@@ -40,6 +40,9 @@
 #include <obs.h>
 #include <qtimer.h>
 #include <string>
+#include <algorithm>
+#include <cstring>
+#include <utility>
 #include <obs-frontend-api.h>
 
 using namespace std;
@@ -114,6 +117,7 @@ void OBSPropertiesView::RefreshProperties()
 	GetScrollPos(h, v, hend, vend);
 
 	children.clear();
+	consumerRowPlaced = false;
 	if (widget)
 		widget->deleteLater();
 
@@ -131,10 +135,26 @@ void OBSPropertiesView::RefreshProperties()
 	obs_property_t *property = obs_properties_first(properties.get());
 	bool hasNoProperties = !property;
 
+	/* The consumer's grouped row first: the fields it named sit above the plugin's own order, at the top of
+	 * the form, as one row of boxes each with its text beside it. */
+	AddRowGroup(layout);
+
 	while (property) {
-		AddProperty(property, layout);
+		/* The consumer's row before the row of the property it named - inert, and free, for every view
+		 * that asked for nothing. */
+		AddConsumerRow(layout, property);
+
+		/* The row above already carries this property: a field built twice is a row the loop forgot to
+		 * skip, and the second copy is the one the user sees while the first is the one the focus
+		 * restore finds (the doubled-widget shape this file's history knows). */
+		if (!IsRowGrouped(obs_property_name(property)))
+			AddProperty(property, layout);
 		obs_property_next(&property);
 	}
+
+	/* The walk met no property of the name the consumer asked for: put the row at the end of the form
+	 * rather than dropping the only way to set the value. */
+	AddConsumerRow(layout, nullptr);
 
 	setWidgetResizable(true);
 	setWidget(widget);
@@ -690,6 +710,175 @@ QWidget *OBSPropertiesView::AddList(obs_property_t *prop, bool &warning)
 		info->ControlChanged();
 
 	return combo;
+}
+
+bool OBSPropertiesView::IsRowGrouped(const char *name) const
+{
+	return std::find_if(rowGroup.begin(), rowGroup.end(),
+			    [name](const PropertyRowEntry &entry) { return entry.name == name; }) != rowGroup.end();
+}
+
+/* One row, the named properties side by side, each with its text **beside** its box: the encoder form's Color
+ * Format / Color Space / Color Range trio as three boxes on one line, placed above the plugin's own order. The
+ * boxes come from AddList - the same builder a normal row uses - so the entries, their item data, the tooltips,
+ * the WidgetInfo registration and the value-changed chain are identical; only the placement and the label's
+ * position and wording differ. A name this object does not carry, that is hidden, that is not a list, or that is
+ * a radio list is skipped, and when nothing of the request applies the row is not built at all.
+ *
+ * The words beside the boxes are the consumer's, and short on purpose: three pairs have to fit in one line, and
+ * the field's own description ("Color Format") is not a word that fits beside a box next to two others - it goes
+ * on the label's tooltip, so the short word is expandable and the plugin's vocabulary is never renamed here (the
+ * encoder owns its field names).
+ *
+ * The shared form names nothing it builds from obs_properties_t, which is why the probe reaches those fields by
+ * their label text; a grouped row has no label-role entry to walk, so its widgets are named here -
+ * <name>EncProp on the box, <name>EncPropLabel on the label, propRowCell_<name> on the cell, and the row under
+ * the consumer's name. A widget the probe can measure is a named widget (AGENTS 8 rule 4). */
+QWidget *OBSPropertiesView::AddRowGroup(QFormLayout *layout)
+{
+	if (rowGroup.empty() || !properties)
+		return nullptr;
+
+	QWidget *row = nullptr;
+	QHBoxLayout *rowLayout = nullptr;
+
+	for (const PropertyRowEntry &entry : rowGroup) {
+		obs_property_t *prop = nullptr;
+
+		for (obs_property_t *el = obs_properties_first(properties.get()); el; obs_property_next(&el)) {
+			if (strcmp(obs_property_name(el), entry.name.c_str()) == 0) {
+				prop = el;
+				break;
+			}
+		}
+
+		if (!prop || !obs_property_visible(prop) || obs_property_get_type(prop) != OBS_PROPERTY_LIST ||
+		    obs_property_list_type(prop) == OBS_COMBO_TYPE_RADIO)
+			continue;
+
+		bool warning = false;
+		QWidget *field = AddList(prop, warning);
+		if (!field)
+			continue;
+
+		if (!row) {
+			row = new QWidget();
+			row->setObjectName(rowGroupName.c_str());
+			rowLayout = new QHBoxLayout(row);
+			rowLayout->setContentsMargins(0, 0, 0, 0);
+			rowLayout->setSpacing(10);
+		}
+
+		const char *name = obs_property_name(prop);
+		const char *desc = obs_property_description(prop);
+
+		/* Underscore, not a colon: a probe step script splits its argument on ':', so an object name
+		 * containing one cannot be addressed by a naming verb. */
+		QWidget *cell = new QWidget();
+		cell->setObjectName(QByteArray("propRowCell_") + name);
+		QHBoxLayout *cellLayout = new QHBoxLayout(cell);
+		cellLayout->setContentsMargins(0, 0, 0, 0);
+		cellLayout->setSpacing(4);
+
+		QLabel *label = new QLabel(entry.label.empty() ? QT_UTF8(desc) : QT_UTF8(entry.label.c_str()));
+		label->setObjectName(QByteArray(name) + "EncPropLabel");
+		label->setToolTip(QT_UTF8(desc));
+		label->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+		if (warning)
+			label->setObjectName("errorLabel");
+		field->setObjectName(QByteArray(name) + "EncProp");
+
+		/* A disabled property is disabled on both halves, as a normal row leaves them. */
+		const bool enabled = obs_property_enabled(prop);
+		label->setEnabled(enabled);
+		field->setEnabled(enabled);
+
+		cellLayout->addWidget(label);
+		cellLayout->addWidget(field, 1);
+		rowLayout->addWidget(cell, 1);
+
+		/* The focus restore of a refresh addresses a property by name; the grouped boxes are named here so a
+		 * refresh that follows an edit of one puts the focus back on it. */
+		if (!lastFocused.empty() && lastFocused.compare(entry.name) == 0)
+			lastWidget = field;
+	}
+
+	if (!row)
+		return nullptr;
+
+	/* SpanningRole, as a group box does: the row gets the form's full width, and not the field column that
+	 * leaves minSize (170 px for an encoder form) to a label this row does not have. */
+	layout->setWidget(layout->rowCount(), QFormLayout::SpanningRole, row);
+	return row;
+}
+
+void OBSPropertiesView::SetRowGroupNames(std::vector<PropertyRowEntry> entries, const char *rowObjectName)
+{
+	rowGroup = std::move(entries);
+	rowGroupName = (rowObjectName && *rowObjectName) ? rowObjectName : "propRowGroup";
+
+	/* The constructors queue the first build, so a view that has not been laid out yet needs no relayout:
+	 * the option is simply in place when the queued ReloadProperties runs. */
+	if (widget)
+		RefreshProperties();
+}
+
+/* The consumer's row, set into the form at the position it asked for: the walk calls this before each property's
+ * own row and the builder runs when the name matches, so the row lands directly above that field's row; the
+ * walk's final call, with no property, is the fallback that keeps the control reachable when this object does not
+ * carry the named one.
+ *
+ * This is the only place that can do it. The rows of this form live in a container widget that RefreshProperties()
+ * destroys and rebuilds (children.clear(); widget->deleteLater()), so a consumer that inserted its own widget
+ * into the layout would have it deleted by the next refresh - which is the failure a placement has to be designed
+ * against, not one it gets to discover later. A hidden anchor needs no special case: AddProperty skips it, so
+ * placing before it is placing where its row would have been.
+ *
+ * SpanningRole, as the grouped row above uses: the row carries its own label, and the field column of a form
+ * reserves this view's minSize (170 px for an encoder form) for a label this row does not have (AGENTS 9.18).
+ * The three dynamic properties are the probe's channel - placement is scored by layout order and by what the
+ * placing code itself recorded, never by comparing rects (AGENTS 9.18), and this function is the only one that
+ * knows both the row index and the plugin's own words for the field it sits above. */
+void OBSPropertiesView::AddConsumerRow(QFormLayout *layout, obs_property_t *property)
+{
+	if (!consumerRowBuilder || consumerRowPlaced)
+		return;
+
+	QWidget *row = consumerRowBuilder();
+	if (!row)
+		return;
+
+	const bool tail = !property;
+	/* rowCount() is a qsizetype; the form's row index is an int. The cast is explicit because the narrowing
+	 * is MSVC's to swallow and Apple clang's to reject (-Wshorten-64-to-32, AGENTS 3a) - a form with two
+	 * billion rows is not the worry, the red macOS leg is. */
+	const int at = static_cast<int>(layout->rowCount());
+
+	layout->setWidget(at, QFormLayout::SpanningRole, row);
+	row->setProperty("propAnchor", QT_UTF8(consumerRowName.c_str()));
+	row->setProperty("propPlacement", tail ? "end" : "above");
+	row->setProperty("propRow", at);
+	if (!tail)
+		row->setProperty("propAnchorLabel", QT_UTF8(obs_property_description(property)));
+
+	consumerRowPlaced = true;
+}
+
+void OBSPropertiesView::SetConsumerRowAbove(const char *propertyName, ConsumerRowBuilder builder)
+{
+	if (!propertyName || !*propertyName || !builder)
+		return;
+
+	consumerRowName = propertyName;
+	consumerRowBuilder = std::move(builder);
+	consumerRowPlaced = false;
+
+	/* As SetRowGroupNames does: called between the construction and its queued first build, this costs no
+	 * second rebuild - which matters for a form whose widgets emit Changed when they are created (AGENTS 9.12:
+	 * an extra layout pass here would light the consumer's "uncommitted edit" flag for a page nobody typed
+	 * into). */
+	if (widget)
+		RefreshProperties();
 }
 
 static void NewButton(QLayout *layout, WidgetInfo *info, const char *themeIcon, void (WidgetInfo::*method)())

@@ -7,6 +7,8 @@
 #include <QPointer>
 #include <vector>
 #include <memory>
+#include <string>
+#include <functional>
 
 class QFormLayout;
 class OBSPropertiesView;
@@ -89,6 +91,23 @@ class OBSPropertiesView : public VScrollArea {
 	using properties_delete_t = decltype(&obs_properties_destroy);
 	using properties_t = std::unique_ptr<obs_properties_t, properties_delete_t>;
 
+public:
+	/* One entry of a grouped row: the name of the list property to place, and the short text to sit **beside**
+	 * its box. The label is the consumer's, because the words that fit next to a box are the page's business
+	 * ("Format", "Space", "Range") while the property's own description ("Color Format") is the field's
+	 * business and stays as the label's tooltip. An empty label takes the description. */
+	struct PropertyRowEntry {
+		std::string name;
+		std::string label;
+	};
+
+	/* A row the **consumer** builds and asks the form to place. The builder runs on every layout pass, so the
+	 * widget it returns is always a child of the container this view owns and is always rebuilt with it - which
+	 * is why the placement cannot be done by inserting into the form from outside: RefreshProperties() destroys
+	 * that container and builds a new one, and a widget parked in it by a consumer would vanish at the first
+	 * refresh, under the user's fingers. */
+	using ConsumerRowBuilder = std::function<QWidget *(void)>;
+
 private:
 	QWidget *widget = nullptr;
 	properties_t properties;
@@ -100,6 +119,17 @@ private:
 	PropertiesUpdateCallback callback = nullptr;
 	PropertiesVisualUpdateCb visUpdateCb = nullptr;
 	int minSize;
+	/* The list properties this view lays out as **one** row at the top of the form, in the order the
+	 * consumer named them, and the object name of that row. Both empty by default: a view that never calls
+	 * SetRowGroupNames is built exactly as it was. */
+	std::vector<PropertyRowEntry> rowGroup;
+	std::string rowGroupName;
+	/* The consumer's own row, the property whose row it asked to sit above, and whether the layout pass now
+	 * running has placed it yet. All three inert by default: a view that never calls SetConsumerRowAbove is
+	 * built exactly as it was - the same contract rowGroup keeps. */
+	std::string consumerRowName;
+	ConsumerRowBuilder consumerRowBuilder;
+	bool consumerRowPlaced = false;
 	std::vector<std::unique_ptr<WidgetInfo>> children;
 	std::string lastFocused;
 	QWidget *lastWidget = nullptr;
@@ -116,6 +146,9 @@ private:
 	QWidget *AddInt(obs_property_t *prop, QFormLayout *layout, QLabel **label);
 	void AddFloat(obs_property_t *prop, QFormLayout *layout, QLabel **label);
 	QWidget *AddList(obs_property_t *prop, bool &warning);
+	bool IsRowGrouped(const char *name) const;
+	QWidget *AddRowGroup(QFormLayout *layout);
+	void AddConsumerRow(QFormLayout *layout, obs_property_t *property);
 	void AddEditableList(obs_property_t *prop, QFormLayout *layout, QLabel *&label);
 	QWidget *AddButton(obs_property_t *prop);
 	void AddColorInternal(obs_property_t *prop, QFormLayout *layout, QLabel *&label, bool supportAlpha);
@@ -185,6 +218,28 @@ public:
 		disableScrolling = !enabled;
 		RefreshProperties();
 	}
+
+	/* Lay the named list properties out as ONE row at the top of this form - the text beside the box, in the
+	 * order given - and skip them in the plugin's own row order, so three of the form's rows become one and
+	 * sit above the plugin's fields. A name that is absent from this object, hidden, not a list, or a radio
+	 * list is skipped; when nothing of the request applies, no row is built at all. The default is empty,
+	 * which is every view this class built before the option existed.
+	 *
+	 * The constructors queue the first build, so a consumer that calls this right after construction gets
+	 * the row on the first layout pass, with no second refresh and no extra Changed. */
+	void SetRowGroupNames(std::vector<PropertyRowEntry> entries, const char *rowObjectName = "propRowGroup");
+
+	/* Set a row the consumer builds directly **above** the row of the named property - the position the
+	 * plugin's own order cannot give a field the plugin does not know about, which is what a control that
+	 * retires two of the plugin's numbers needs in order to read as the field it replaces rather than as a
+	 * note under the form.
+	 *
+	 * The builder is called on every layout pass and its widget is placed as one spanning row, so the row
+	 * survives the container rebuild that RefreshProperties() performs (a consumer that inserted into the
+	 * form itself would lose the widget at the first refresh). When this object carries no property of that
+	 * name, the row is placed at the **end** of the form instead of being dropped: a control the user cannot
+	 * reach is a control that does not exist. Nothing is asked, built or moved until this is called. */
+	void SetConsumerRowAbove(const char *propertyName, ConsumerRowBuilder builder);
 
 	void SetDisabled(bool disabled);
 
