@@ -158,7 +158,7 @@ bool obs_init_module(obs_module_t *module)
 
 	module->loaded = module->load();
 	if (!module->loaded)
-		blog(LOG_WARNING, "Failed to initialize module '%s'", module->file);
+		blog(LOG_DEBUG, "Failed to initialize module '%s'", module->file);
 
 	profile_end(profile_name);
 	return module->loaded;
@@ -307,7 +307,7 @@ static void load_all_callback(void *param, const struct obs_module_info2 *info)
 	get_plugin_info(info->bin_path, &is_obs_plugin, &can_load_obs_plugin);
 
 	if (!is_obs_plugin) {
-		blog(LOG_WARNING, "Skipping module '%s', not an OBS plugin", info->bin_path);
+		blog(LOG_DEBUG, "Skipping module '%s', not an OBS plugin", info->bin_path);
 		return;
 	}
 
@@ -631,7 +631,7 @@ lookup_t *obs_module_load_locale(obs_module_t *module, const char *default_local
 	bfree(file);
 
 	if (!lookup) {
-		blog(LOG_WARNING, "Failed to load '%s' text for module: '%s'", default_locale, module->file);
+		blog(LOG_DEBUG, "Failed to load '%s' text for module: '%s'", default_locale, module->file);
 		goto cleanup;
 	}
 
@@ -645,7 +645,7 @@ lookup_t *obs_module_load_locale(obs_module_t *module, const char *default_local
 	file = obs_find_module_file(module, str.array);
 
 	if (!text_lookup_add(lookup, file))
-		blog(LOG_WARNING, "Failed to load '%s' text for module: '%s'", locale, module->file);
+		blog(LOG_DEBUG, "Failed to load '%s' text for module: '%s'", locale, module->file);
 
 	bfree(file);
 cleanup:

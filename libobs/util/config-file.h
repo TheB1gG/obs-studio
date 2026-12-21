@@ -64,6 +64,11 @@ EXPORT bool config_get_bool(config_t *config, const char *section, const char *n
 EXPORT double config_get_double(config_t *config, const char *section, const char *name);
 
 EXPORT bool config_remove_value(config_t *config, const char *section, const char *name);
+/* Removes a whole section - every value the file held under that name, defaults untouched. Returns false
+ * when no such section exists. Deleting a thing properly needs this: without it a caller can only name the
+ * keys it knows about, which leaves any key a person typed by hand sitting under a name the application has
+ * already retired. */
+EXPORT bool config_remove_section(config_t *config, const char *section);
 
 /*
  * DEFAULT VALUES

@@ -664,6 +664,11 @@ EXPORT bool obs_video_active(void);
 /** Sets the primary output source for a channel. */
 EXPORT void obs_set_output_source(uint32_t channel, obs_source_t *source);
 
+/** Detaches the source that the audio-monitoring deduplication reads on every audio frame and
+ *  releases the reference libobs holds on it. Call this before dropping that source's last
+ *  reference; OBSBasic::ClearSceneData does, beside obs_set_output_source(). */
+EXPORT void obs_clear_monitoring_duplication(void);
+
 /**
  * Gets the primary output source for a channel and increments the reference
  * counter for that source.  Use obs_source_release to release.
@@ -2320,6 +2325,55 @@ EXPORT uint32_t obs_encoder_get_fps_den(const obs_encoder_t *encoder);
 /** For video encoders, returns the number of frames encoded */
 EXPORT uint32_t obs_encoder_get_encoded_frames(const obs_encoder_t *encoder);
 
+/**
+ * Frame and byte counters of one video encoder and of the delivery mix that feeds it
+ * (see obs_encoder_get_frame_counters()).
+ *
+ * mix_frames/mix_lag_skipped are properties of the mix, so they are shared by every encoder
+ * bound to the same mix (encoder-mix reuse). mix_lag_skipped counts only frames a consumer
+ * did not keep up with; deliberate frame-rate-divisor (decimation) skips are per encoder in
+ * frames_decimated.
+ */
+struct obs_encoder_frame_counters {
+	uint64_t mix_frames;
+	uint64_t mix_lag_skipped;
+	uint64_t frames_offered;
+	uint64_t frames_decimated;
+	uint64_t frames_encoded;
+	uint64_t encoded_bytes;
+};
+
+/**
+ * Fills in the counters of a video encoder and the mix feeding it; leaves the struct zeroed
+ * for an invalid handle or an audio encoder. The counters restart when an encoder attaches
+ * to a delivery mix (first consumer there) or is re-bound to a different one (live re-scale,
+ * encoder re-init), so a caller displaying deltas must re-baseline whenever a value drops.
+ */
+EXPORT void obs_encoder_get_frame_counters(const obs_encoder_t *encoder, struct obs_encoder_frame_counters *out);
+
+/*
+ * Ask a video encoder to emit an IDR as soon as it encodes its next frame.
+ *
+ * A second output attaching to an encoder that is already encoding receives nothing
+ * decodable until the first keyframe of its own callback: send_first_video_packet()
+ * drops every earlier packet.  Without a forced IDR that is a full GOP of dead air
+ * for the new consumer only (up to 8 s at keyint 250).  libobs raises this request
+ * itself when an output attaches mid-session; call it to re-anchor a running session.
+ *
+ * Safe to call from any thread: the request is a flag on the encoder, consumed by the
+ * plugin on its own encode thread (see obs_encoder_keyframe_requested).  An encoder
+ * whose plugin has no forced-keyframe support simply waits for its next natural
+ * keyframe, which is the behaviour from before this API existed.
+ */
+EXPORT void obs_encoder_request_keyframe(obs_encoder_t *encoder);
+
+/*
+ * Consumes a request raised with obs_encoder_request_keyframe(): returns true once per
+ * request.  Video encoder plugins must call this on their encode thread and, when it
+ * returns true, force an IDR onto the frame they are about to submit.
+ */
+EXPORT bool obs_encoder_keyframe_requested(obs_encoder_t *encoder);
+
 /** For audio encoders, returns the sample rate of the audio */
 EXPORT uint32_t obs_encoder_get_sample_rate(const obs_encoder_t *encoder);
 
@@ -2358,6 +2412,27 @@ EXPORT enum video_colorspace obs_encoder_get_preferred_color_space(const obs_enc
  */
 EXPORT void obs_encoder_set_preferred_range(obs_encoder_t *encoder, enum video_range_type range);
 EXPORT enum video_range_type obs_encoder_get_preferred_range(const obs_encoder_t *encoder);
+
+/**
+ * The colour facts of the frames this encoder is actually being fed.
+ *
+ * obs_encoder_is_identity_rgb() answers whether the track carries raw G/B/R samples encoded with
+ * the identity matrix - the case in which a container has to write primaries=unspecified,
+ * transfer=unspecified, matrix=identity and full range, because that is what the encoder itself
+ * writes into its SPS/VUI (obs-nvenc's nvenc_apply_identity_vui(), obs-qsv11.c's (Y410, SRGB, FULL)
+ * marker triple, and x264/x265's colormatrix=gbr encode).
+ *
+ * obs_encoder_get_delivery_colour() resolves a track's colorspace/range/format with the priority
+ * every container writer must share: the mix the encoder draws from when it is fed a GPU texture
+ * (what the pipeline honoured, which is not always what was asked), and the encoder's published
+ * preferred_* only for a non-texture encoder, which converts inside the plugin and has no mix of
+ * its own to ask. Fields that stay unresolved come back DEFAULT/NONE so the caller can fall back to
+ * its own session. Both functions are the single owner of that decision: a writer that reads the
+ * published values directly can tag a refused request as though it had run.
+ */
+EXPORT bool obs_encoder_is_identity_rgb(const obs_encoder_t *encoder);
+EXPORT void obs_encoder_get_delivery_colour(const obs_encoder_t *encoder, enum video_colorspace *space,
+					    enum video_range_type *range, enum video_format *format);
 
 /** Gets the default settings for an encoder type */
 EXPORT obs_data_t *obs_encoder_defaults(const char *id);
@@ -2467,6 +2542,35 @@ EXPORT bool obs_encoder_set_group(obs_encoder_t *encoder, obs_encoder_group_t *g
 EXPORT bool obs_encoder_is_in_group(const obs_encoder_t *encoder);
 EXPORT obs_encoder_group_t *obs_encoder_group_create();
 EXPORT void obs_encoder_group_destroy(obs_encoder_group_t *group);
+
+/**
+ * Adds an encoder that is **already producing** to a group that is not started yet (S2).
+ *
+ * This is the sharing shape the multitrack encoder pool builds: a session's rendition set mixes encoders it
+ * created itself with encoders a connection before it created, and the set as a whole is one frame-sync group
+ * for that session. The added member is marked inherited - it is not counted toward this group's readiness,
+ * because its frames are anchored by the group that started it - so the group's own members can reach their
+ * anchor and deliver.
+ *
+ * Returns false when the encoder is not active (use obs_encoder_set_group for a member built with the group),
+ * when the group already has started encoders (its anchor is settled, and a member that joins now would not
+ * start on it), when the encoder is already a member of this group, or when the group does not own the encoder
+ * (an encoder's members are its views, and a group is destroyed by clearing them - a group cannot hold a member
+ * it has no view of).
+ */
+EXPORT bool obs_encoder_group_add_shared(obs_encoder_group_t *group, obs_encoder_t *encoder);
+
+/**
+ * Names the frame-sync view an output consumes (S2).
+ *
+ * Set this before starting the output, on an output whose encoders are shared with another connection: every
+ * video encoder of the output then delivers its packets to this output's view, so the start anchor and the
+ * keyframe alignment the muxer checks are the ones of the rendition set this connection uploads. Callers that
+ * leave it unset keep the previous behaviour (each encoder's own group).
+ *
+ * Returns false if the output is active: the view is decided at start, when the callbacks are registered.
+ */
+EXPORT bool obs_output_set_encoder_group(obs_output_t *output, obs_encoder_group_t *group);
 
 /* ------------------------------------------------------------------------- */
 /* Stream Services */
