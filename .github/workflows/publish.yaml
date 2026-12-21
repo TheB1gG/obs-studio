@@ -314,7 +314,12 @@ jobs:
           count: 5
           urlPrefix: 'https://cdn-fastly.obsproject.com/downloads'
           customTitle: 'OBS Studio'
-          customLink: 'https://obsproject.com/'
+          # The page a macOS appcast entry sends a person to. The prefix above is
+          # where the signed dmg is hosted - both belong to the macOS Sparkle slice
+          # that is parked until this fork has signing, notarisation and appcast
+          # hosting (update/README.md), and neither is reachable from a build that
+          # blanks SPARKLE_APPCAST_URL.
+          customLink: 'https://github.com/TheB1gG/obs-studio'
 
       - name: Upload Artifacts 📡
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
