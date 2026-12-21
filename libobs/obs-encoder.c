@@ -259,6 +259,17 @@ static bool raw_gpu_conversion_supported(enum video_format format)
  * as-is (no scaling or conversion required); MIX_ACQUIRE_FAILED means no mix
  * could be acquired.
  */
+/* Whether a DELIVERY carries RGB components, and whether a VIDEO MODE does. They are not the same
+ * question and cannot share a predicate: the delivery side speaks the texture layout's names
+ * (GBRA/GBR10/BGRA - what an encoder is actually fed), while the video mode's own 8-bit RGB is
+ * VIDEO_FORMAT_RGBA, a value no encoder is ever handed on this fork's texture path. Testing the base
+ * canvas with the delivery predicate read an RGBA video mode as YUV and the decline in
+ * acquire_encoder_only_mix never fired (measured 2026-12-21 on t82's obs_nvenc_hevc_tex
+ * rgb-identity cells). Both predicates live with the identity-RGB family below; the mix decision made
+ * at the top of this file has to ask them, so the names are declared before it. */
+static bool encoder_format_is_rgb_family(enum video_format format);
+static bool video_mode_is_rgb(enum video_format format);
+
 static enum encoder_mix_acquire acquire_encoder_only_mix(struct obs_encoder *encoder, struct obs_core_video_mix **out_mix)
 {
 	*out_mix = NULL;
@@ -351,6 +362,32 @@ static enum encoder_mix_acquire acquire_encoder_only_mix(struct obs_encoder *enc
 				space = encoder_info.colorspace;
 			if (range == VIDEO_RANGE_DEFAULT)
 				range = encoder_info.range;
+		}
+
+		/* An RGB video mode that this encoder cannot be fed as RGB is a declined request,
+		 * and a declined request is spoken (AGENTS 9.14). The branch above has refused an
+		 * explicit preferred format the texture path cannot carry since this function
+		 * existed; the no-preference path never compared the delivery the encoder asked
+		 * for against what the base canvas actually holds, so [Video] ColorFormat=RGBA on
+		 * a 4:2:0 hardware encoder silently produced a YUV encode under a YUV matrix with
+		 * no line in the log saying the RGB had been dropped - measured on
+		 * obs_nvenc_hevc_tex, which delivered yuv420p10le over an RGBA canvas. That is not
+		 * a broken encode, it is a different encode from the one the video mode asked for,
+		 * so this warns and lets the session start rather than blocking it. The sentence
+		 * reuses the established "is not supported for GPU texture encoding" clause so that
+		 * every RGB decline stays one greppable family, and names both sides and the way
+		 * out. A packed 4:4:4 carrier tagged SRGB/full is this fork's own raw-RGB repack
+		 * (see packed_carrier_is_raw_rgb) and is therefore an honoured RGB delivery. */
+		if (video_mode_is_rgb(info->format) && !encoder_format_is_rgb_family(format) &&
+		    !((format == VIDEO_FORMAT_AYUV || format == VIDEO_FORMAT_Y410) && space == VIDEO_CS_SRGB &&
+		      range == VIDEO_RANGE_FULL)) {
+			blog(LOG_WARNING,
+			     "Encoder \"%s\": the video output's RGB format %s is not supported for GPU texture "
+			     "encoding on this encoder; it is fed %s, which subsamples the RGB components away and "
+			     "tags the encode with a YUV matrix. Choose a YUV video format (Settings -> Video) or "
+			     "an encoder that carries RGB.",
+			     obs_encoder_get_name(encoder), get_video_format_name(info->format),
+			     get_video_format_name(format));
 		}
 
 		conversion_requested = format != info->format || space != info->colorspace || range != info->range;
@@ -3278,6 +3315,37 @@ static bool encoder_format_is_rgb_family(const enum video_format format)
 	case VIDEO_FORMAT_GBRP12:
 	case VIDEO_FORMAT_GBR10:
 	case VIDEO_FORMAT_GBRA:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/* The RGB spellings a video output (Settings -> Video -> Color Format) can present as its base. This
+ * is the delivery list above plus the packed and float forms a video mode uses and no encoder is ever
+ * handed on this fork's texture path: libobs's own RGB group (video-io.h, the switch that separates
+ * these from the planar-YUV list) holds RGBA, BGRA, BGRX, BGR3, R10L, R10P, GBRA, GBR10, GBRP,
+ * GBRP12 and RGBA16F. The float one is what this fork's high-fidelity master becomes - obs.c maps
+ * VIDEO_FORMAT_RGBA16F to GS_CS_SRGB_16F, the label a mix line prints - so a predicate that stopped at
+ * the 8-bit spellings read an RGB session as YUV and the decline in acquire_encoder_only_mix never
+ * fired (measured 2026-12-21 on t82's obs_nvenc_hevc_tex rgb-identity cells, base SRGB_16F, delivery
+ * P010, log silent). Y800 sits in that enum group and is excluded deliberately: grayscale carries no
+ * RGB components to drop. AYUV/Y410 are excluded for the same reason - they are packed 4:4:4 YUV
+ * carriers, and the raw-RGB repack that rides them is recognised by its SRGB/full tag. */
+static bool video_mode_is_rgb(const enum video_format format)
+{
+	switch (format) {
+	case VIDEO_FORMAT_RGBA:
+	case VIDEO_FORMAT_BGRA:
+	case VIDEO_FORMAT_BGRX:
+	case VIDEO_FORMAT_BGR3:
+	case VIDEO_FORMAT_RGBA16F:
+	case VIDEO_FORMAT_R10L:
+	case VIDEO_FORMAT_R10P:
+	case VIDEO_FORMAT_GBRA:
+	case VIDEO_FORMAT_GBR10:
+	case VIDEO_FORMAT_GBRP:
+	case VIDEO_FORMAT_GBRP12:
 		return true;
 	default:
 		return false;
