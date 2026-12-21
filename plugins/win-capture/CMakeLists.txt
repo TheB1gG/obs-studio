@@ -8,9 +8,27 @@ if(NOT TARGET OBS::inject-library)
   add_subdirectory("${CMAKE_SOURCE_DIR}/shared/obs-inject-library" "${CMAKE_BINARY_DIR}/shared/obs-inject-library")
 endif()
 
-option(ENABLE_COMPAT_UPDATES "Checks for capture compatibility data updates" ON)
+# Fork build: game capture downloads its GPU/driver compatibility package from upstream at
+# startup, and the warnings that package feeds link back to upstream's knowledge base. The
+# bundled plugins/win-capture/data/compatibility.json carries the same data in the repository,
+# so the download is off by default; the URL is the fork's own path for a packager who hosts a
+# newer package than the one committed here.
+option(ENABLE_COMPAT_UPDATES "Checks for capture compatibility data updates" OFF)
 
-set(COMPAT_URL "https://obsproject.com/obs2_update/win-capture" CACHE STRING "Default services package URL")
+set(COMPAT_URL "https://raw.githubusercontent.com/TheB1gG/obs-studio/HEAD/update/win-capture" CACHE STRING "Default services package URL")
+
+# The default above is not enough on its own, and this is not theory: a tree configured before
+# this retarget carries ENABLE_COMPAT_UPDATES=ON and COMPAT_URL=https://obsproject.com/... in its
+# cache, and a cache entry outranks the default (AGENTS.md section 3h's empty-cache rule, one
+# layer down into an egress decision). Measured 2026-12-21 on such a tree - the source said OFF,
+# the plugin was still built with the fetch compiled in and dialling the old host. So the rule is
+# stated where it can be enforced: the package is fetched only from a host this fork owns, and a
+# cached value that names anything else - upstream included - turns the fetch off, and says so in
+# the configure log rather than quietly keeping a request alive.
+if(ENABLE_COMPAT_UPDATES AND NOT COMPAT_URL MATCHES "^https://raw\\.githubusercontent\\.com/TheB1gG/")
+  message(STATUS "COMPAT_URL '${COMPAT_URL}' is not a fork-owned package path - disabling the compatibility-data download")
+  set(ENABLE_COMPAT_UPDATES OFF CACHE BOOL "Checks for capture compatibility data updates" FORCE)
+endif()
 mark_as_advanced(COMPAT_URL)
 
 if(NOT TARGET OBS::ipc-util)

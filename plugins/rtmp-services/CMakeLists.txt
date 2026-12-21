@@ -1,14 +1,32 @@
 cmake_minimum_required(VERSION 3.28...3.30)
 
-option(ENABLE_SERVICE_UPDATES "Checks for service updates" ON)
+# Fork build: the provider list is fetched from upstream and it carries
+# upstream's curated providers, their ingest endpoints and each provider's
+# multitrack-video configuration URL — a remote document then decides where
+# this build connects. The repository's own plugins/rtmp-services/data/services.json
+# is the authoritative list here, so the download is off by default (see
+# plugins/rtmp-services/rtmp-server-additional.c). Re-enable it only against a
+# fork-owned services package.
+option(ENABLE_SERVICE_UPDATES "Checks for service updates" OFF)
 
 set(
   RTMP_SERVICES_URL
-  "https://obsproject.com/obs2_update/rtmp-services"
+  "https://raw.githubusercontent.com/TheB1gG/obs-studio/HEAD/update/rtmp-services"
   CACHE STRING
   "Default services package URL"
   FORCE
 )
+
+# The URL is FORCE'd above, so an old tree can never keep a cached obsproject.com destination -
+# the host is the fork's whatever the cache says. What a cache CAN keep is the ON that predates
+# this change (AGENTS.md section 3h's lesson about reusing a cache), and that leaves a request to
+# a path the fork has not published yet on every start. It is harmless and it is noise, so the
+# decision is spoken in the configure log instead of being left to the person reading a session
+# log for a 404: re-configure the tree (cmake -B <dir> -DENABLE_SERVICE_UPDATES=OFF) or start
+# from an empty cache to make the OFF default true for it.
+if(ENABLE_SERVICE_UPDATES)
+  message(STATUS "the RTMP provider list will be downloaded from '${RTMP_SERVICES_URL}'")
+endif()
 mark_as_advanced(RTMP_SERVICES_URL)
 
 if(NOT TARGET OBS::file-updater)

@@ -1,6 +1,6 @@
 {
     "$schema": "schema/package-schema.json",
-    "url": "https://obsproject.com/obs2_update/rtmp-services/v5",
+    "url": "https://raw.githubusercontent.com/TheB1gG/obs-studio/HEAD/update/rtmp-services/v5",
     "version": 272,
     "files": [
         {

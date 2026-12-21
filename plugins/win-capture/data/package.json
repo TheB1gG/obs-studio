@@ -1,6 +1,6 @@
 {
     "$schema": "schema/package-schema.json",
-    "url": "https://obsproject.com/obs2_update/win-capture/v1",
+    "url": "https://raw.githubusercontent.com/TheB1gG/obs-studio/HEAD/update/win-capture/v1",
     "version": 9,
     "files": [
         {
