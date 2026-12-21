@@ -1639,7 +1639,6 @@ OBSBasicFilters #widget_2 QPushButton {
 OBSBasicSettings {
     qproperty-generalIcon: url(theme:Dark/settings/general.svg);
     qproperty-appearanceIcon: url(theme:Dark/settings/appearance.svg);
-    qproperty-streamIcon: url(theme:Dark/settings/stream.svg);
     qproperty-outputIcon: url(theme:Dark/settings/output.svg);
     qproperty-audioIcon: url(theme:Dark/settings/audio.svg);
     qproperty-videoIcon: url(theme:Dark/settings/video.svg);
@@ -1870,6 +1869,41 @@ OBSBasic {
     qproperty-sceneIcon: url(theme:Dark/sources/scene.svg);
     qproperty-defaultIcon: url(theme:Dark/sources/default.svg);
     qproperty-audioProcessOutputIcon: url(theme:Dark/sources/windowaudio.svg);
+}
+
+/* Scene Grid
+ *
+ * The scene list's grid presentation, a dock of its own since the list became a folder tree. The cells are the
+ * scene names in one flat grid - the same buttons the Scenes dock drew in grid mode before f73861b34 - and the
+ * metrics are qproperties of the view, so the cell size is a theme value and not a size written in code. The
+ * .list-grid hook is the dynamic property SceneGridList sets on the frame that holds it. */
+
+SceneGridList {
+    qproperty-gridItemWidth: 154;
+    qproperty-gridItemHeight: var(--input_height_base);
+}
+
+.list-grid SceneGridList::item {
+    color: var(--text);
+    background-color: var(--button_bg);
+    border-radius: var(--border_radius);
+    margin: var(--spacing_base);
+}
+
+.list-grid SceneGridList::item:selected {
+    background-color: var(--list_item_bg_selected);
+}
+
+.list-grid SceneGridList::item:checked {
+    background-color: var(--primary);
+}
+
+.list-grid SceneGridList::item:hover {
+    background-color: var(--list_item_bg_hover);
+}
+
+.list-grid SceneGridList::item:selected:hover {
+    background-color: var(--list_item_bg_hover);
 }
 
 /* Studio Mode T-Bar */
