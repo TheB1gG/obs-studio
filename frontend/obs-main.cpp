@@ -735,19 +735,73 @@ static int run_program(fstream &logFile, int argc, char *argv[])
 
 #define MAX_CRASH_REPORT_SIZE (200 * 1024)
 
+/* The exit code of a crash in a run that asked for no dialog: a launcher tells a clean shutdown (0) from a
+ * crash without reading the screen. Documented in test/pre-gate/README.md. */
+#define EXIT_OBS_CRASHED 5
+
+/* Set by --no-crash-dialog, or by OBS_NO_CRASH_DIALOG for a launcher that cannot reach the argument list -
+ * which is how the pre-gate harness and the UI probe pass it. */
+static bool no_crash_dialog = false;
+
 #ifdef _WIN32
 
-#define CRASH_MESSAGE                                                      \
-	"Woops, OBS has crashed!\n\nWould you like to copy the crash log " \
-	"to the clipboard? The crash log will still be saved to:\n\n%s"
+/* Three buttons, and the text says which one does what: a Win32 message box can only be labelled
+ * Yes / No / Cancel, so the wording lives in the body. The path is what a person at the keyboard
+ * actually needs to hand over ("the report is at ..."), the whole report is what gets pasted into a
+ * bug report, and neither should cost a trip through Explorer. */
+#define CRASH_MESSAGE                                                          \
+	"Woops, OBS has crashed!\n\n"                                          \
+	"The crash report was saved to:\n\n%s\n\n"                             \
+	"Press  Yes     to copy the crash report to the clipboard,\n"          \
+	"       Cancel  to copy only the path above,\n"                        \
+	"   or  No      to close without copying anything."
 
-static void main_crash_handler(const char *format, va_list args, void * /* param */)
+/* Runs on the thread that just died, after the report file was written: raw Win32 only - no Qt, no
+ * event loop, nothing that can wait. A clipboard that is owned by another process is not worth a
+ * second failure here; the text is in the dialog and in the file either way. */
+static void copy_text_to_clipboard(const char *to_copy)
 {
-	char *text = new char[MAX_CRASH_REPORT_SIZE];
+	if (!to_copy)
+		return;
 
-	vsnprintf(text, MAX_CRASH_REPORT_SIZE, format, args);
-	text[MAX_CRASH_REPORT_SIZE - 1] = 0;
+	/* CF_TEXT is defined as NUL-terminated ANSI, so the terminator is part of what is handed to
+	 * the clipboard; a block of exactly strlen bytes left every reader walking past the end. */
+	size_t len = strlen(to_copy) + 1;
 
+	HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, len);
+	if (!mem)
+		return;
+
+	void *dst = GlobalLock(mem);
+	if (!dst) {
+		GlobalFree(mem);
+		return;
+	}
+	memcpy(dst, to_copy, len);
+	GlobalUnlock(mem);
+
+	if (!OpenClipboard(NULL)) {
+		GlobalFree(mem);
+		return;
+	}
+
+	EmptyClipboard();
+	/* On success the clipboard owns the block from here on; on failure it is still ours. */
+	if (!SetClipboardData(CF_TEXT, mem))
+		GlobalFree(mem);
+	CloseClipboard();
+}
+
+/* Everything a crash report is worth, in one place: write the file, then either print the facts to the
+ * streams (the suppressed form) or show the three-button box (the form a person at the keyboard chooses
+ * from). `terminate` is the difference between a process that is dying and a run that asked to see the
+ * dialog on purpose: the real handler passes true and never returns, the pre-gate verb passes false so the
+ * case can read the clipboard after the button and then quit cleanly.
+ *
+ * ONE copy of both forms, because a gate that drives a second implementation of the dialog proves nothing
+ * about the one users see (AGENTS 9.14: measure the artifact the consumer produces). */
+static void present_crash_report(const char *text, bool terminate)
+{
 	string crashFilePath = "obs-studio/crashes";
 
 	delete_oldest_file(true, crashFilePath.c_str());
@@ -785,22 +839,89 @@ static void main_crash_handler(const char *format, va_list args, void * /* param
 
 	string finalMessage = string(message_buffer.get(), message_buffer.get() + size);
 
-	int ret = MessageBoxA(NULL, finalMessage.c_str(), "OBS has crashed!", MB_YESNO | MB_ICONERROR | MB_TASKMODAL);
-
-	if (ret == IDYES) {
-		size_t len = strlen(text);
-
-		HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, len);
-		memcpy(GlobalLock(mem), text, len);
-		GlobalUnlock(mem);
-
-		OpenClipboard(0);
-		EmptyClipboard();
-		SetClipboardData(CF_TEXT, mem);
-		CloseClipboard();
+	if (no_crash_dialog || getenv("OBS_NO_CRASH_DIALOG")) {
+		/* The facts the dialog would have carried, on the streams a launcher reads, and nothing that
+		 * waits. A task-modal MessageBoxA never returns in an unattended run: a scripted session that
+		 * crashed sat on "OBS has crashed!" while its harness polled for an exit code that was only
+		 * produced by a human clicking the window (2026-11-18, a scripted live multitrack session: two
+		 * launches, the second queued behind the first one's dialog). The report text is printed as
+		 * well as written, because writing the file can itself be what failed. */
+		fputs("\n===== PREGATE-CRASH: OBS crashed; the crash dialog is suppressed =====\n", stdout);
+		fputs(text, stdout);
+		printf("crash report: %s\n", absolutePath.c_str());
+		fflush(stdout);
+		fprintf(stderr, "PREGATE-CRASH exit=%d report=%s\n", EXIT_OBS_CRASHED, absolutePath.c_str());
+		fflush(stderr);
+		/* The dying path leaves with the code a launcher can tell from a clean shutdown; a run that
+		 * only wanted to be told cannot be served a dialog, so it gets the lines and returns. */
+		if (terminate)
+			exit(EXIT_OBS_CRASHED);
+		return;
 	}
 
-	exit(-1);
+	int ret = MessageBoxA(NULL, finalMessage.c_str(), "OBS has crashed!",
+			      MB_YESNOCANCEL | MB_ICONERROR | MB_TASKMODAL);
+
+	/* Yes copies the report, Cancel copies just the path - see CRASH_MESSAGE for the wording the
+	 * person at the keyboard is reading while choosing. */
+	if (ret == IDYES)
+		copy_text_to_clipboard(text);
+	else if (ret == IDCANCEL)
+		copy_text_to_clipboard(absolutePath.c_str());
+
+	/* A process that is dying has no way to skip this; a run that asked to see the dialog does, and the
+	 * case that drives the three buttons must still be alive to read the clipboard back. */
+	if (terminate)
+		exit(-1);
+}
+
+/* The handler libobs installs for a fault: build the report text and hand it to the one presentation that
+ * also serves the probe verb, so the gated dialog and the dying dialog are the same code (see
+ * present_crash_report). */
+static void main_crash_handler(const char *format, va_list args, void * /* param */)
+{
+	char *text = new char[MAX_CRASH_REPORT_SIZE];
+
+	vsnprintf(text, MAX_CRASH_REPORT_SIZE, format, args);
+	text[MAX_CRASH_REPORT_SIZE - 1] = 0;
+
+	present_crash_report(text, true);
+}
+
+/* The pre-gate entry to the crash dialog: OBS_PREGATE_ACTIONS=crash@<seconds> reaches here from the action
+ * list in widgets/OBSBasic.cpp, and test/pre-gate/cases/t96-crash-dialog-clipboard.ps1 is what it exists for.
+ *
+ * Without it the three buttons of round 174 - Yes copies the report, Cancel copies the path, No copies
+ * nothing - are a surface no gate can open: the harness suppresses the dialog by design, so that behaviour
+ * was verified by an eye at the window and by nothing else. AGENTS 8 rule 1: a verb a gate needs goes INTO
+ * the test surface, never into a temporary hook beside it.
+ *
+ * Two rules make it safe to ship. It REFUSES while the dialog is suppressed rather than overriding the
+ * suppression: an unattended run that forgot to clear OBS_NO_CRASH_DIALOG must never sit on a task-modal box,
+ * which is the hang that variable exists for (2026-11-18) - so the answer is a log line a case can assert on
+ * and no window at all. And it does not exit, so the driver can read the clipboard back and then close the
+ * app for real, which is the only way the shutdown ledger of 3b gets read.
+ *
+ * The report text is synthetic and says so; the case greps its sentinel to tell "the report went to the
+ * clipboard" from "only the path did". */
+void OBSProbeCrashDialog(void)
+{
+	if (no_crash_dialog || getenv("OBS_NO_CRASH_DIALOG")) {
+		blog(LOG_WARNING,
+		     "pregate: crash@ refused - the crash dialog is suppressed by OBS_NO_CRASH_DIALOG or --no-crash-dialog, "
+		     "and an unattended run must not sit on a modal box; clear the variable to gate the dialog");
+		return;
+	}
+
+	static const char probe_report[] = "PREGATE-CRASH-SENTINEL-8f21: this is not a real crash.\n"
+					   "OBS_PREGATE_ACTIONS=crash@ asked for the crash dialog so its three buttons "
+					   "can be gated.\n"
+					   "Crash reason:  the probe verb, on purpose\n"
+					   "Stack trace:\n"
+					   "  OBSProbeCrashDialog()  frontend/obs-main.cpp\n"
+					   "  (the case reads this body, so it has to be more than one line)\n";
+
+	present_crash_report(probe_report, false);
 }
 
 static void load_debug_privilege(void)
@@ -876,7 +997,7 @@ static void delete_safe_mode_sentinel(void)
 static constexpr char vcRunErrorTitle[] = "Outdated Visual C++ Runtime";
 static constexpr char vcRunErrorMsg[] = "OBS Studio requires a newer version of the Microsoft Visual C++ "
 					"Redistributables.\n\nYou will now be directed to the download page.";
-static constexpr char vcRunInstallerUrl[] = "https://obsproject.com/visual-studio-2022-runtimes";
+static constexpr char vcRunInstallerUrl[] = "https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist";
 
 static bool vc_runtime_outdated()
 {
@@ -984,6 +1105,11 @@ int main(int argc, char *argv[])
 		} else if (arg_is(argv[i], "--disable-shutdown-check", nullptr)) {
 			/* This exists mostly to bypass the dialog during development. */
 			disable_shutdown_check = true;
+
+		} else if (arg_is(argv[i], "--no-crash-dialog", nullptr)) {
+			/* The crash handler's answer to an unattended run: no dialog, the report on stdout, and an
+			 * exit code the caller can act on (see main_crash_handler). */
+			no_crash_dialog = true;
 
 		} else if (arg_is(argv[i], "--always-on-top", nullptr)) {
 			opt_always_on_top = true;

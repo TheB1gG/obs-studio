@@ -370,6 +370,17 @@ void TaskbarOverlayInit()
 
 void TaskbarOverlaySetStatus(TaskbarOverlayStatus status)
 {
+	/* The permanent witness for the indicator-coherence gates: the taskbar dot has no state an
+	 * outside reader can see, so the only way to tell after the fact which side of a Stop it landed
+	 * on is to record every transition here, at the one place that touches ITaskbarList4 (the user
+	 * report of 2026-12-17: the red dot survived the stopped stream; OBSBasic::OnDeactivate prints
+	 * the inputs, this line is the verdict, and test/pre-gate/cases/t100-stop-during-prepare.ps1
+	 * asserts the pair). */
+	blog(LOG_INFO, "[taskbar] overlay icon: %s",
+	     status == TaskbarOverlayStatusActive   ? "active"
+	     : status == TaskbarOverlayStatusPaused ? "paused"
+						    : "inactive");
+
 	ITaskbarList4 *taskbarIcon;
 	auto hr = CoCreateInstance(CLSID_TaskbarList, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&taskbarIcon));
 
