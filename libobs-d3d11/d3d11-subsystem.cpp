@@ -407,7 +407,7 @@ bool gs_device::Y410Supported()
 		gs_texture_2d y410(this, NV12_CX, NV12_CY, GS_Y410, 1, nullptr, GS_RENDER_TARGET | GS_SHARED_KM_TEX,
 				   GS_TEXTURE_2D, false);
 		success = true;
-		blog(LOG_INFO, "Y410 textures supported!");
+		blog(LOG_DEBUG, "Y410 textures supported!");
 	} catch (const HRError &error) {
 		blog(LOG_ERROR, "Y410 unsupported: %s (%08lX)", error.str, error.hr);
 	} catch (const char *error) {

@@ -1052,11 +1052,31 @@ static inline void video_sleep(struct obs_core_video *video, uint64_t *p_time, u
 			continue;
 
 		if (encoder->encoder_group) {
-			struct obs_encoder_group *group = encoder->encoder_group;
-			pthread_mutex_lock(&group->mutex);
-			if (group->num_encoders_started >= group->encoders.num && !group->start_timestamp)
-				group->start_timestamp = *p_time;
-			pthread_mutex_unlock(&group->mutex);
+			/* S2: a ready encoder anchors every view it owns. The pre-view code anchored the one
+			 * group it knew about, which is exactly what an encoder with a single owned view still
+			 * does; the views it inherited are not anchored here, because their frames are anchored
+			 * by the group that started them. */
+			for (size_t v = 0; v < encoder->views.num; v++) {
+				struct obs_encoder_view *view = &encoder->views.array[v];
+				if (view->inherited)
+					continue;
+				struct obs_encoder_group *group = view->group;
+				pthread_mutex_lock(&group->mutex);
+				/* Only the members this view owns are counted toward its anchor; a view whose
+				 * members are all shared needs no anchor and gets none. */
+				if ((size_t)group->num_encoders_started >= (size_t)group->num_encoders_own &&
+				    !group->start_timestamp)
+					group->start_timestamp = *p_time;
+				pthread_mutex_unlock(&group->mutex);
+			}
+
+			if (encoder->views.num == 0) {
+				struct obs_encoder_group *group = encoder->encoder_group;
+				pthread_mutex_lock(&group->mutex);
+				if (group->num_encoders_started >= group->encoders.num && !group->start_timestamp)
+					group->start_timestamp = *p_time;
+				pthread_mutex_unlock(&group->mutex);
+			}
 		}
 		obs_encoder_release(encoder);
 	}

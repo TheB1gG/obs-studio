@@ -140,6 +140,16 @@ struct encoder_packet {
 
 	/** Encoder from which the track originated from */
 	obs_encoder_t *encoder;
+
+	/**
+	 * The frame-sync view (group) this packet was delivered to (S2).
+	 *
+	 * A shared encoder produces one packet stream and fans it out to every consumer; the consumer's own
+	 * start anchor and keyframe alignment are what a muxer has to check, so the view rides with the packet.
+	 * Set by libobs on delivery, and copied with the packet by obs_encoder_packet_ref/create_instance, so an
+	 * output that queues packets reads the view it was delivered on. NULL means "the encoder's own group".
+	 */
+	struct obs_encoder_group *group;
 };
 
 /** Encoder input frame */
