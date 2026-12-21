@@ -9,6 +9,9 @@ target_sources(
     utility/BasicOutputHandler.cpp
     utility/BasicOutputHandler.hpp
     utility/display-helpers.hpp
+    utility/EncoderPool.cpp
+    utility/EncoderPool.hpp
+    utility/EncoderStats.hpp
     utility/FFmpegCodec.cpp
     utility/FFmpegCodec.hpp
     utility/FFmpegFormat.cpp
@@ -20,6 +23,8 @@ target_sources(
     utility/GoLiveAPI_Network.hpp
     utility/GoLiveAPI_PostData.cpp
     utility/GoLiveAPI_PostData.hpp
+    utility/GoLiveConfigCache.cpp
+    utility/GoLiveConfigCache.hpp
     utility/item-widget-helpers.cpp
     utility/item-widget-helpers.hpp
     utility/MissingFilesModel.cpp
@@ -27,6 +32,8 @@ target_sources(
     utility/MissingFilesPathItemDelegate.cpp
     utility/MissingFilesPathItemDelegate.hpp
     utility/models/multitrack-video.hpp
+    utility/MultitrackEncoderPool.cpp
+    utility/MultitrackEncoderPool.hpp
     utility/MultitrackVideoError.cpp
     utility/MultitrackVideoError.hpp
     utility/MultitrackVideoOutput.cpp
@@ -58,9 +65,11 @@ target_sources(
     utility/ScreenshotObj.cpp
     utility/ScreenshotObj.hpp
     utility/SettingsEventFilter.hpp
-    utility/SimpleOutput.cpp
-    utility/SimpleOutput.hpp
     utility/StartMultiTrackVideoStreamingGuard.hpp
+    utility/StreamingDestinations.cpp
+    utility/StreamingDestinations.hpp
+    utility/StreamDestinationRuntime.cpp
+    utility/StreamDestinationRuntime.hpp
     utility/SurfaceEventFilter.hpp
     utility/system-info.hpp
     utility/undo_stack.cpp

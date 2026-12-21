@@ -3,7 +3,12 @@ target_sources(
   PRIVATE
     settings/OBSBasicSettings_A11y.cpp
     settings/OBSBasicSettings_Appearance.cpp
-    settings/OBSBasicSettings_Stream.cpp
+    settings/OBSBasicSettings_Service.cpp
+    settings/OBSBasicSettings_Destinations.cpp
+    settings/OBSBasicSettings_EncoderPool.cpp
+    settings/OBSBasicSettings_Recordings.cpp
+    settings/OBSBasicSettings_Sections.hpp
+    settings/OBSBasicSettings_UiProbe.cpp
     settings/OBSBasicSettings.cpp
     settings/OBSBasicSettings.hpp
     settings/OBSHotkeyEdit.cpp

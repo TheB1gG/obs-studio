@@ -53,6 +53,9 @@ target_sources(
     components/OBSPreviewScalingLabel.hpp
     components/OBSSourceLabel.cpp
     components/OBSSourceLabel.hpp
+    components/PressGesture.hpp
+    components/SceneGridList.cpp
+    components/SceneGridList.hpp
     components/SceneTree.cpp
     components/SceneTree.hpp
     components/SilentUpdateCheckBox.hpp

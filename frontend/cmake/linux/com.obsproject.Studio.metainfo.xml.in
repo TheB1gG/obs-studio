@@ -28,9 +28,18 @@
       <li>Get a high level view of your production using the Multiview. Monitor 8 different scenes and easily cue or transition to any of them with merely a single or double click.</li>
     </ul>
   </description>
-  <url type="homepage">https://obsproject.com</url>
-  <url type="bugtracker">https://github.com/obsproject/obs-studio/issues</url>
-  <url type="donation">https://obsproject.com/contribute</url>
+  <!-- The four identity entries below name this repository on purpose: a
+       software centre that sends a fork build's bug report, donation link or
+       release-notes click to another project's pages describes a build that
+       project does not ship. The screenshot and the translate entry stay
+       upstream's, because both are content this fork does not produce: the
+       screenshot is a hosted image and the translations come from upstream's
+       translation project. The application id and the developer entry stay as
+       they are too - they are the installed identity of the desktop file, and
+       splitting them is a packaging decision, not a network one. -->
+  <url type="homepage">https://github.com/TheB1gG/obs-studio</url>
+  <url type="bugtracker">https://github.com/TheB1gG/obs-studio/issues</url>
+  <url type="donation">https://github.com/TheB1gG/obs-studio</url>
   <url type="translate">https://crowdin.com/project/obs-studio</url>
 
   <recommends>
@@ -59,10 +68,10 @@
 
   <releases>
     <release version="@OBS_VERSION@" date="@APPDATA_RELEASE_DATE@">
-      <url type="details">https://github.com/obsproject/obs-studio/releases/tag/@OBS_VERSION@</url>
+      <url type="details">https://github.com/TheB1gG/obs-studio/releases/tag/@OBS_VERSION@</url>
     </release>
   </releases>
   <custom>
-    <value key="flathub::manifest">https://github.com/obsproject/obs-studio/blob/@GIT_HASH@/build-aux/</value>
+    <value key="flathub::manifest">https://github.com/TheB1gG/obs-studio/blob/@GIT_HASH@/build-aux/</value>
   </custom>
 </component>

@@ -26,7 +26,8 @@ target_sources(
     utility/AutoUpdateThread.hpp
     utility/crypto-helpers-mbedtls.cpp
     utility/crypto-helpers.hpp
-    utility/models/branches.hpp
+    utility/GitHubReleaseFeed.cpp
+    utility/GitHubReleaseFeed.hpp
     utility/models/whatsnew.hpp
     utility/platform-windows.cpp
     utility/system-info-windows.cpp
@@ -69,7 +70,18 @@ endif()
 
 set_source_files_properties(utility/AutoUpdateThread.cpp PROPERTIES COMPILE_DEFINITIONS OBS_COMMIT="${OBS_COMMIT}")
 
-add_subdirectory(updater)
+# The installer that read its per-file manifest from obsproject.com and took its
+# binaries from the obsproject CDN. This fork publishes one archive per platform
+# as a GitHub release, which that installer cannot consume, and nothing in the
+# frontend launches it any more - the update check offers the release page
+# instead. It returns with the in-place updater that installs from the release
+# archive (it would otherwise ship a binary that talks to infrastructure this
+# repository does not control).
+option(ENABLE_LEGACY_CDN_UPDATER "Build the upstream per-file CDN updater (dormant: this fork releases archives, not files)" OFF)
+
+if(ENABLE_LEGACY_CDN_UPDATER)
+  add_subdirectory(updater)
+endif()
 
 set_property(TARGET obs-studio APPEND PROPERTY AUTORCC_OPTIONS --format-version 1)
 
