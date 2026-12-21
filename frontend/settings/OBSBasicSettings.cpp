@@ -29,8 +29,10 @@
 #endif
 #include <utility/audio-encoders.hpp>
 #include <utility/BaseLexer.hpp>
+#include <utility/EncoderPool.hpp> /* pruneRetiredAudioProperties + pruneHeadroomProperties: the form's one property-fetch hook */
 #include <utility/FFmpegCodec.hpp>
 #include <utility/FFmpegFormat.hpp>
+#include <utility/PregateNoFocus.hpp>
 #include <utility/SettingsEventFilter.hpp>
 #ifdef YOUTUBE_ENABLED
 #include <utility/YoutubeApiWrappers.hpp>
@@ -41,16 +43,29 @@
 #include <properties-view.hpp>
 #include <qt-wrappers.hpp>
 
+#include <QAbstractItemView> /* the combo's popup view: this Qt has no QComboBox::isPopupVisible() */
 #include <QCompleter>
 #include <QStandardItemModel>
+/* The headroom row builds its own widgets (the row builder at CreateEncoderPropertyView's side): this
+ * TU never did that before, so the headers are named rather than trusted to arrive transitively
+ * (AGENTS 3a - Apple libc++ does not provide what a Qt header happens to pull in). */
+#include <QComboBox>
+#include <QGridLayout>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMouseEvent>
+#include <QPaintEvent> /* the mark's paintEvent: HeadroomMark paints itself on and off below the layout */
+#include <QRegularExpression>
+#include <QRegularExpressionValidator>
+#include <QSize>
+#include <QValidator>
+#include <algorithm>
 
 #include <sstream>
 
 #include "moc_OBSBasicSettings.cpp"
 
 using namespace std;
-
-extern const char *get_simple_output_encoder(const char *encoder);
 
 extern bool restart;
 extern bool opt_allow_opengl;
@@ -200,31 +215,6 @@ static int FindClosestAvailableAudioBitrate(QComboBox *box, int bitrate)
 }
 #undef INVALID_BITRATE
 
-static void PopulateSimpleBitrates(QComboBox *box, bool opus)
-{
-	auto &bitrateMap = opus ? GetSimpleOpusEncoderBitrateMap() : GetSimpleAACEncoderBitrateMap();
-	if (bitrateMap.empty())
-		return;
-
-	vector<pair<QString, QString>> pairs;
-	for (auto &entry : bitrateMap)
-		pairs.emplace_back(QString::number(entry.first), obs_encoder_get_display_name(entry.second.c_str()));
-
-	QString currentBitrate = box->currentText();
-	box->clear();
-
-	for (auto &pair : pairs) {
-		box->addItem(pair.first);
-		box->setItemData(box->count() - 1, pair.second, Qt::ToolTipRole);
-	}
-
-	if (box->findData(currentBitrate) == -1) {
-		int bitrate = FindClosestAvailableAudioBitrate(box, currentBitrate.toInt());
-		box->setCurrentText(QString::number(bitrate));
-	} else
-		box->setCurrentText(currentBitrate);
-}
-
 static void PopulateAdvancedBitrates(initializer_list<QComboBox *> boxes, const char *stream_id, const char *rec_id)
 {
 	auto &streamBitrates = GetAudioEncoderBitrates(stream_id);
@@ -298,11 +288,9 @@ bool EncoderAvailable(const char *encoder);
 #define TOOLBUTTON_CHANGED &QToolButton::toggled
 #define SCROLL_CHANGED  &QSpinBox::valueChanged
 #define DSCROLL_CHANGED &QDoubleSpinBox::valueChanged
-#define TEXT_CHANGED    &QPlainTextEdit::textChanged
 #define SLIDER_CHANGED  &QSlider::valueChanged
 
 #define GENERAL_CHANGED &OBSBasicSettings::GeneralChanged
-#define STREAM1_CHANGED &OBSBasicSettings::Stream1Changed
 #define OUTPUTS_CHANGED &OBSBasicSettings::OutputsChanged
 #define AUDIO_RESTART   &OBSBasicSettings::AudioChangedRestart
 #define AUDIO_CHANGED   &OBSBasicSettings::AudioChanged
@@ -325,11 +313,40 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 
 	setWindowFlags(windowFlags() & ~Qt::WindowContextHelpButtonHint);
 
+	/* OBS_PREGATE_NOFOCUS-START */
+	/* The Settings dialog is the second window a suite run opens - and a modal dialog is the loudest focus
+	 * steal there is: the probe's steps drive widgets programmatically, so the keyboard is not wanted. Same
+	 * attribute as the main window (OBSBasic::OBSInit), same env gate (utility/PregateNoFocus.hpp): unset, or
+	 * the hatch value, a person opening Settings gets the dialog in front as always. Measured by
+	 * test/pre-gate/cases/t44-quiet-desktop.ps1. */
+	if (pregateNoFocusArmed())
+		setAttribute(Qt::WA_ShowWithoutActivating, true);
+	/* OBS_PREGATE_NOFOCUS-END */
+
 	ui->setupUi(this);
 
 	main->EnableOutputs(false);
 
 	ui->listWidget->setAttribute(Qt::WA_MacShowFocusRect, false);
+
+	/* Streaming destinations are the default surface: the page and its list row always exist and are always
+	 * populated. They used to be gated behind [General] StreamingDestinationsPage while the feature shipped
+	 * dark; the flag is gone (profile loads drop it), and a profile without a destination list gets one from
+	 * importLegacyLayout() on load, so this page always has something to show. */
+	SetupDestinationsPage();
+
+	/* B25: the Recordings page - N recordings, each with its own positional video/audio track lists. It
+	 * replaces the single pair of reference pickers (which could stage at most one def per kind, so no
+	 * recording could gain a second track by clicking); the recorder's own reference file keeps its name and
+	 * its one writer, and the card for recording 1 now fills it with a list. */
+	SetupRecordingsSection();
+
+	/* OBS_PREGATE_UIPROBE-START */
+	/* The UI probe (AGENTS.md section 8): a no-op unless OBS_PREGATE_UIPROBE names a directory. The
+	 * dialog is opened by the OBS_PREGATE_ACTIONS verb "settings", so a probe run needs one OBS launch
+	 * and one step script; see test/ui-probe/probe.ps1. */
+	StartUiProbe();
+	/* OBS_PREGATE_UIPROBE-END */
 
 	/* clang-format off */
 	HookWidget(ui->language,             COMBO_CHANGED,  GENERAL_CHANGED);
@@ -376,57 +393,6 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	HookWidget(ui->appearanceDensity2,   CHECK_CHANGED,  APPEAR_CHANGED);
 	HookWidget(ui->appearanceDensity3,   CHECK_CHANGED,  APPEAR_CHANGED);
 	HookWidget(ui->appearanceDensity4,   CHECK_CHANGED,  APPEAR_CHANGED);
-	HookWidget(ui->service,              COMBO_CHANGED,  STREAM1_CHANGED);
-	HookWidget(ui->server,               COMBO_CHANGED,  STREAM1_CHANGED);
-	HookWidget(ui->customServer,         EDIT_CHANGED,   STREAM1_CHANGED);
-	HookWidget(ui->serviceCustomServer,  EDIT_CHANGED,   STREAM1_CHANGED);
-	HookWidget(ui->key,                  EDIT_CHANGED,   STREAM1_CHANGED);
-	HookWidget(ui->bandwidthTestEnable,  CHECK_CHANGED,  STREAM1_CHANGED);
-	HookWidget(ui->twitchAddonDropdown,  COMBO_CHANGED,  STREAM1_CHANGED);
-	HookWidget(ui->useAuth,              CHECK_CHANGED,  STREAM1_CHANGED);
-	HookWidget(ui->authUsername,         EDIT_CHANGED,   STREAM1_CHANGED);
-	HookWidget(ui->authPw,               EDIT_CHANGED,   STREAM1_CHANGED);
-	HookWidget(ui->ignoreRecommended,    CHECK_CHANGED,  STREAM1_CHANGED);
-	HookWidget(ui->enableMultitrackVideo,      CHECK_CHANGED,  STREAM1_CHANGED);
-	HookWidget(ui->multitrackVideoRequestMaxTracks,           CHECK_CHANGED,  STREAM1_CHANGED);
-	HookWidget(ui->multitrackVideoMaximumAggregateBitrateAuto, CHECK_CHANGED,  STREAM1_CHANGED);
-	HookWidget(ui->multitrackVideoMaximumAggregateBitrate,     SCROLL_CHANGED, STREAM1_CHANGED);
-	HookWidget(ui->multitrackVideoMaximumVideoTracksAuto, CHECK_CHANGED,  STREAM1_CHANGED);
-	HookWidget(ui->multitrackVideoMaximumVideoTracks,     SCROLL_CHANGED, STREAM1_CHANGED);
-	HookWidget(ui->multitrackVideoStreamDumpEnable,            CHECK_CHANGED,  STREAM1_CHANGED);
-	HookWidget(ui->multitrackVideoOverlayCorner,              COMBO_CHANGED,  STREAM1_CHANGED);
-	HookWidget(ui->multitrackVideoOverlaySize,               COMBO_CHANGED,  STREAM1_CHANGED);
-	HookWidget(ui->multitrackVideoConfigOverrideEnable,        CHECK_CHANGED,  STREAM1_CHANGED);
-	HookWidget(ui->multitrackVideoConfigOverride,              TEXT_CHANGED,   STREAM1_CHANGED);
-	HookWidget(ui->multitrackVideoConfigOverridePreset1,       TEXT_CHANGED,   STREAM1_CHANGED);
-	HookWidget(ui->multitrackVideoConfigOverridePreset2,       TEXT_CHANGED,   STREAM1_CHANGED);
-	HookWidget(ui->multitrackVideoAdditionalCanvas,            COMBO_CHANGED,   STREAM1_CHANGED);
-	HookWidget(ui->outputMode,           COMBO_CHANGED,  OUTPUTS_CHANGED);
-	HookWidget(ui->simpleOutputPath,     EDIT_CHANGED,   OUTPUTS_CHANGED);
-	HookWidget(ui->simpleNoSpace,        CHECK_CHANGED,  OUTPUTS_CHANGED);
-	HookWidget(ui->simpleOutRecFormat,   COMBO_CHANGED,  OUTPUTS_CHANGED);
-	HookWidget(ui->simpleOutputVBitrate, SCROLL_CHANGED, OUTPUTS_CHANGED);
-	HookWidget(ui->simpleOutStrEncoder,  COMBO_CHANGED,  OUTPUTS_CHANGED);
-	HookWidget(ui->simpleOutStrAEncoder, COMBO_CHANGED,  OUTPUTS_CHANGED);
-	HookWidget(ui->simpleOutputABitrate, COMBO_CHANGED,  OUTPUTS_CHANGED);
-	HookWidget(ui->simpleOutputABitrateMode, TOOLBUTTON_CHANGED, OUTPUTS_CHANGED);
-	HookWidget(ui->simpleOutputAQuality, SCROLL_CHANGED, OUTPUTS_CHANGED);
-	HookWidget(ui->simpleOutAdvanced,    CHECK_CHANGED,  OUTPUTS_CHANGED);
-	HookWidget(ui->simpleOutPreset,      COMBO_CHANGED,  OUTPUTS_CHANGED);
-	HookWidget(ui->simpleOutCustom,      EDIT_CHANGED,   OUTPUTS_CHANGED);
-	HookWidget(ui->simpleOutRecQuality,  COMBO_CHANGED,  OUTPUTS_CHANGED);
-	HookWidget(ui->simpleOutRecEncoder,  COMBO_CHANGED,  OUTPUTS_CHANGED);
-	HookWidget(ui->simpleOutRecAEncoder, COMBO_CHANGED,  OUTPUTS_CHANGED);
-	HookWidget(ui->simpleOutRecTrack1,   CHECK_CHANGED,  OUTPUTS_CHANGED);
-	HookWidget(ui->simpleOutRecTrack2,   CHECK_CHANGED,  OUTPUTS_CHANGED);
-	HookWidget(ui->simpleOutRecTrack3,   CHECK_CHANGED,  OUTPUTS_CHANGED);
-	HookWidget(ui->simpleOutRecTrack4,   CHECK_CHANGED,  OUTPUTS_CHANGED);
-	HookWidget(ui->simpleOutRecTrack5,   CHECK_CHANGED,  OUTPUTS_CHANGED);
-	HookWidget(ui->simpleOutRecTrack6,   CHECK_CHANGED,  OUTPUTS_CHANGED);
-	HookWidget(ui->simpleOutMuxCustom,   EDIT_CHANGED,   OUTPUTS_CHANGED);
-	HookWidget(ui->simpleReplayBuf,      GROUP_CHANGED,  OUTPUTS_CHANGED);
-	HookWidget(ui->simpleRBSecMax,       SCROLL_CHANGED, OUTPUTS_CHANGED);
-	HookWidget(ui->simpleRBMegsMax,      SCROLL_CHANGED, OUTPUTS_CHANGED);
 	HookWidget(ui->advOutEncoder,        COMBO_CHANGED,  OUTPUTS_CHANGED);
 	HookWidget(ui->advOutAEncoder,       COMBO_CHANGED,  OUTPUTS_CHANGED);
 	HookWidget(ui->advOutTrack1BitrateMode, TOOLBUTTON_CHANGED, OUTPUTS_CHANGED);
@@ -441,9 +407,6 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	HookWidget(ui->advOutTrack4Quality, SCROLL_CHANGED, OUTPUTS_CHANGED);
 	HookWidget(ui->advOutTrack5Quality, SCROLL_CHANGED, OUTPUTS_CHANGED);
 	HookWidget(ui->advOutTrack6Quality, SCROLL_CHANGED, OUTPUTS_CHANGED);
-	HookWidget(ui->advOutRescale,        CBEDIT_CHANGED, OUTPUTS_CHANGED);
-	HookWidget(ui->advOutRescaleFilter,  COMBO_CHANGED,  OUTPUTS_CHANGED);
-	HookWidget(ui->advOutStreamFps,      COMBO_CHANGED,  OUTPUTS_CHANGED);
 	HookWidget(ui->advOutTrack1,         CHECK_CHANGED,  OUTPUTS_CHANGED);
 	HookWidget(ui->advOutTrack2,         CHECK_CHANGED,  OUTPUTS_CHANGED);
 	HookWidget(ui->advOutTrack3,         CHECK_CHANGED,  OUTPUTS_CHANGED);
@@ -456,15 +419,14 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	HookWidget(ui->advOutMultiTrack4,    CHECK_CHANGED,  OUTPUTS_CHANGED);
 	HookWidget(ui->advOutMultiTrack5,    CHECK_CHANGED,  OUTPUTS_CHANGED);
 	HookWidget(ui->advOutMultiTrack6,    CHECK_CHANGED,  OUTPUTS_CHANGED);
+	/* advOutRecPath, advOutNoSpace and advOutRecFormat left this page with the profile recorder's
+	 * card (B25): the folder, the file-name spacing and the container are the card's File section now,
+	 * staging [AdvOut] RecFilePath / RecFileNameWithoutSpace / RecFormat2 in
+	 * OBSBasicSettings_Recordings.cpp. They are not hooked here because they are not widgets here -
+	 * a second editor of a card value is the drift AGENTS 9.1 forbids. */
 	HookWidget(ui->advOutRecType,        COMBO_CHANGED,  OUTPUTS_CHANGED);
-	HookWidget(ui->advOutRecPath,        EDIT_CHANGED,   OUTPUTS_CHANGED);
-	HookWidget(ui->advOutNoSpace,        CHECK_CHANGED,  OUTPUTS_CHANGED);
-	HookWidget(ui->advOutRecFormat,      COMBO_CHANGED,  OUTPUTS_CHANGED);
 	HookWidget(ui->advOutRecEncoder,     COMBO_CHANGED,  OUTPUTS_CHANGED);
 	HookWidget(ui->advOutRecAEncoder,    COMBO_CHANGED,  OUTPUTS_CHANGED);
-	HookWidget(ui->advOutRecRescale,     CBEDIT_CHANGED, OUTPUTS_CHANGED);
-	HookWidget(ui->advOutRecRescaleFilter, COMBO_CHANGED, OUTPUTS_CHANGED);
-	HookWidget(ui->advOutRecFps,         COMBO_CHANGED,  OUTPUTS_CHANGED);
 	HookWidget(ui->advOutMuxCustom,      EDIT_CHANGED,   OUTPUTS_CHANGED);
 	HookWidget(ui->advOutSplitFile,      CHECK_CHANGED,  OUTPUTS_CHANGED);
 	HookWidget(ui->advOutSplitFileType,  COMBO_CHANGED,  OUTPUTS_CHANGED);
@@ -555,8 +517,8 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 #endif
 	HookWidget(ui->filenameFormatting,   EDIT_CHANGED,   ADV_CHANGED);
 	HookWidget(ui->overwriteIfExists,    CHECK_CHANGED,  ADV_CHANGED);
-	HookWidget(ui->simpleRBPrefix,       EDIT_CHANGED,   ADV_CHANGED);
-	HookWidget(ui->simpleRBSuffix,       EDIT_CHANGED,   ADV_CHANGED);
+	HookWidget(ui->advRBPrefix,       EDIT_CHANGED,   ADV_CHANGED);
+	HookWidget(ui->advRBSuffix,       EDIT_CHANGED,   ADV_CHANGED);
 	HookWidget(ui->streamDelayEnable,    CHECK_CHANGED,  ADV_CHANGED);
 	HookWidget(ui->streamDelaySec,       SCROLL_CHANGED, ADV_CHANGED);
 	HookWidget(ui->streamDelayPreserve,  CHECK_CHANGED,  ADV_CHANGED);
@@ -582,8 +544,6 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 
 #undef ADD_HOTKEY_FOCUS_TYPE
 
-	ui->simpleOutputVBitrate->setSingleStep(50);
-	ui->simpleOutputVBitrate->setSuffix(" Kbps");
 	ui->advOutFFVBitrate->setSingleStep(50);
 	ui->advOutFFVBitrate->setSuffix(" Kbps");
 	ui->advOutFFABitrate->setSuffix(" Kbps");
@@ -668,12 +628,6 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 #endif
 
 	connect(ui->streamDelaySec, &QSpinBox::valueChanged, this, &OBSBasicSettings::UpdateStreamDelayEstimate);
-	connect(ui->outputMode, &QComboBox::currentIndexChanged, this, &OBSBasicSettings::UpdateStreamDelayEstimate);
-	connect(ui->simpleOutputVBitrate, &QSpinBox::valueChanged, this, &OBSBasicSettings::UpdateStreamDelayEstimate);
-	connect(ui->simpleOutputABitrate, &QComboBox::currentIndexChanged, this,
-		&OBSBasicSettings::UpdateStreamDelayEstimate);
-	connect(ui->simpleOutputABitrateMode, &QToolButton::toggled, this,
-		&OBSBasicSettings::SimpleAudioBitrateModeChanged);
 	connect(ui->advOutTrack1Bitrate, &QComboBox::currentIndexChanged, this,
 		&OBSBasicSettings::UpdateStreamDelayEstimate);
 	connect(ui->advOutTrack2Bitrate, &QComboBox::currentIndexChanged, this,
@@ -693,6 +647,7 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	installEventFilter(new SettingsEventFilter());
 
 	LoadFormats();
+
 
 	auto ReloadAudioSources = [](void *data, calldata_t *param) {
 		auto settings = static_cast<OBSBasicSettings *>(data);
@@ -724,38 +679,12 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	};
 	hotkeyUnregistered.Connect(obs_get_signal_handler(), "hotkey_unregister", ReloadHotkeysIgnore, this);
 
-	FillSimpleRecordingValues();
 	if (obs_audio_monitoring_available())
 		FillAudioMonitoringDevices();
 
 	connect(ui->channelSetup, &QComboBox::currentIndexChanged, this, &OBSBasicSettings::SurroundWarning);
 	connect(ui->channelSetup, &QComboBox::currentIndexChanged, this, &OBSBasicSettings::SpeakerLayoutChanged);
 	connect(ui->lowLatencyBuffering, &QCheckBox::clicked, this, &OBSBasicSettings::LowLatencyBufferingChanged);
-	connect(ui->simpleOutRecQuality, &QComboBox::currentIndexChanged, this,
-		&OBSBasicSettings::SimpleRecordingQualityChanged);
-	connect(ui->simpleOutRecQuality, &QComboBox::currentIndexChanged, this,
-		&OBSBasicSettings::SimpleRecordingQualityLosslessWarning);
-	connect(ui->simpleOutRecFormat, &QComboBox::currentIndexChanged, this,
-		&OBSBasicSettings::SimpleRecordingEncoderChanged);
-	connect(ui->simpleOutStrEncoder, &QComboBox::currentIndexChanged, this,
-		&OBSBasicSettings::SimpleStreamingEncoderChanged);
-	connect(ui->simpleOutStrEncoder, &QComboBox::currentIndexChanged, this,
-		&OBSBasicSettings::SimpleRecordingEncoderChanged);
-	connect(ui->simpleOutRecEncoder, &QComboBox::currentIndexChanged, this,
-		&OBSBasicSettings::SimpleRecordingEncoderChanged);
-	connect(ui->simpleOutRecAEncoder, &QComboBox::currentIndexChanged, this,
-		&OBSBasicSettings::SimpleRecordingEncoderChanged);
-	connect(ui->simpleOutputVBitrate, &QSpinBox::valueChanged, this,
-		&OBSBasicSettings::SimpleRecordingEncoderChanged);
-	connect(ui->simpleOutputABitrate, &QComboBox::currentIndexChanged, this,
-		&OBSBasicSettings::SimpleRecordingEncoderChanged);
-	connect(ui->simpleOutAdvanced, &QCheckBox::toggled, this, &OBSBasicSettings::SimpleRecordingEncoderChanged);
-	connect(ui->ignoreRecommended, &QCheckBox::toggled, this, &OBSBasicSettings::SimpleRecordingEncoderChanged);
-	connect(ui->simpleReplayBuf, &QGroupBox::toggled, this, &OBSBasicSettings::SimpleReplayBufferChanged);
-	connect(ui->simpleOutputVBitrate, &QSpinBox::valueChanged, this, &OBSBasicSettings::SimpleReplayBufferChanged);
-	connect(ui->simpleOutputABitrate, &QComboBox::currentIndexChanged, this,
-		&OBSBasicSettings::SimpleReplayBufferChanged);
-	connect(ui->simpleRBSecMax, &QSpinBox::valueChanged, this, &OBSBasicSettings::SimpleReplayBufferChanged);
 #if QT_VERSION >= QT_VERSION_CHECK(6, 7, 0)
 	connect(ui->advOutSplitFile, &QCheckBox::checkStateChanged, this, &OBSBasicSettings::AdvOutSplitFileChanged);
 #else
@@ -783,6 +712,12 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	connect(ui->advOutTrack6Bitrate, &QComboBox::currentIndexChanged, this,
 		&OBSBasicSettings::AdvReplayBufferChanged);
 	connect(ui->advOutRecType, &QComboBox::currentIndexChanged, this, &OBSBasicSettings::AdvReplayBufferChanged);
+	/* The recorder type also decides whether the profile recorder's card owns its container, folder and
+	 * file name: with the FFmpeg muxer writing the file, those four fields edit keys the session never
+	 * reads, so the card shows the sentence that names the owner instead. The rule is applied by the
+	 * card's restatement - and a rule that only runs when the page is built describes the dialog as it was
+	 * opened, not the dialog (AGENTS 9.2, 9.19). */
+	connect(ui->advOutRecType, &QComboBox::currentIndexChanged, this, [this]() { RestateRecordingCard("1"); });
 	connect(ui->advOutRecEncoder, &QComboBox::currentIndexChanged, this, &OBSBasicSettings::AdvReplayBufferChanged);
 	connect(ui->advRBSecMax, &QSpinBox::valueChanged, this, &OBSBasicSettings::AdvReplayBufferChanged);
 
@@ -801,44 +736,20 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	addScaleFilter("Basic.Settings.Video.DownscaleFilter.BilinearLowQuality", OBS_SCALE_BILINEAR_LOWRES);
 	addScaleFilter("Basic.Settings.Video.DownscaleFilter.IntegerArea", OBS_SCALE_INTEGER_AREA);
 
-	auto connectScaleFilter = [&](QComboBox *filter, QComboBox *res) -> void {
-		connect(filter, &QComboBox::currentIndexChanged, this,
-			[this, res, filter](int) { res->setEnabled(filter->currentData() != OBS_SCALE_DISABLE); });
-	};
+	/* The legacy rescale combos are not wired any more. advOutRescale/advOutRescaleFilter/advOutStreamFps
+	 * and the advOutRec* three stay in the .ui hidden (the probe measures all nine HIDDEN), and nothing
+	 * reads or writes their [AdvOut] keys: see EncoderShapeSource in EncoderPool.hpp for how those values
+	 * decided encodes nobody could see. The filter combo used to enable its rescale combo, which is a
+	 * rule between two invisible widgets. */
+	/* The RTMP plugin's own two lists for a connection's socket options - the family hint and the adapter to
+	 * bind. Shared with every destination card that offers the same five values, so the two surfaces cannot
+	 * offer a person different adapters (AGENTS 9.14). */
+	FillRtmpNetworkChoiceLists(ui->ipFamily, ui->bindToIP);
 
-	connectScaleFilter(ui->advOutRescaleFilter, ui->advOutRescale);
-	connectScaleFilter(ui->advOutRecRescaleFilter, ui->advOutRecRescale);
-
-	// Get Bind to IP Addresses
-	obs_properties_t *ppts = obs_get_output_properties("rtmp_output");
-	obs_property_t *p = obs_properties_get(ppts, "bind_ip");
-
-	size_t count = obs_property_list_item_count(p);
-	for (size_t i = 0; i < count; i++) {
-		const char *name = obs_property_list_item_name(p, i);
-		const char *val = obs_property_list_item_string(p, i);
-
-		ui->bindToIP->addItem(QT_UTF8(name), val);
-	}
-
-	// Add IP Family options
-	p = obs_properties_get(ppts, "ip_family");
-
-	count = obs_property_list_item_count(p);
-	for (size_t i = 0; i < count; i++) {
-		const char *name = obs_property_list_item_name(p, i);
-		const char *val = obs_property_list_item_string(p, i);
-
-		ui->ipFamily->addItem(QT_UTF8(name), val);
-	}
-
-	obs_properties_destroy(ppts);
-
-	ui->multitrackVideoNoticeBox->setVisible(false);
-
-	InitStreamPage();
 	InitAppearancePage();
+
 	LoadSettings(false);
+
 
 	// Per-output FPS (streaming/recording) dropdowns must reflect the base video FPS set in the
 	// Video tab, so repopulate them whenever the base FPS changes. They are initially populated
@@ -865,9 +776,6 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	});
 
 	PopulateOutputFpsDropdowns(GetBaseFpsFromConfig());
-
-
-
 
 
 	ui->advOutTrack1->setAccessibleName(QTStr("Basic.Settings.Output.Adv.Audio.Track1"));
@@ -904,21 +812,18 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	connect(ui->advOutRecTrack4, &QCheckBox::clicked, this, &OBSBasicSettings::AdvOutRecCheckWarnings);
 	connect(ui->advOutRecTrack5, &QCheckBox::clicked, this, &OBSBasicSettings::AdvOutRecCheckWarnings);
 	connect(ui->advOutRecTrack6, &QCheckBox::clicked, this, &OBSBasicSettings::AdvOutRecCheckWarnings);
-	connect(ui->advOutRecFormat, &QComboBox::currentIndexChanged, this, &OBSBasicSettings::AdvOutRecCheckWarnings);
 	connect(ui->advOutRecEncoder, &QComboBox::currentIndexChanged, this, &OBSBasicSettings::AdvOutRecCheckWarnings);
 
-	// Check codec compatibility when format (container) changes
-	connect(ui->advOutRecFormat, &QComboBox::currentIndexChanged, this, &OBSBasicSettings::AdvOutRecCheckCodecs);
+	/* The container's warning and codec-compatibility checks no longer hang off a combo on this page:
+	 * the profile recorder's card owns the container now and calls AdvOutRecCheckCodecs() from its own
+	 * change handler (OBSBasicSettings_Recordings.cpp), which is why deleting the combo here would
+	 * otherwise have quietly retired the "these two cannot record together" check with it (AGENTS 9.11). */
 
 	// Set placeholder used when selection was reset due to incompatibilities
 	ui->advOutAEncoder->setPlaceholderText(QTStr("CodecCompat.CodecPlaceholder"));
 	ui->advOutRecEncoder->setPlaceholderText(QTStr("CodecCompat.CodecPlaceholder"));
 	ui->advOutRecAEncoder->setPlaceholderText(QTStr("CodecCompat.CodecPlaceholder"));
-	ui->simpleOutRecEncoder->setPlaceholderText(QTStr("CodecCompat.CodecPlaceholder"));
-	ui->simpleOutRecAEncoder->setPlaceholderText(QTStr("CodecCompat.CodecPlaceholder"));
-	ui->simpleOutRecFormat->setPlaceholderText(QTStr("CodecCompat.ContainerPlaceholder"));
 
-	SimpleRecordingQualityChanged();
 	AdvOutSplitFileChanged();
 	AdvOutRecCheckCodecs();
 	AdvOutRecCheckWarnings();
@@ -935,28 +840,21 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	QValidator *validator = new QRegularExpressionValidator(rx, this);
 	ui->baseResolution->lineEdit()->setValidator(validator);
 	ui->outputResolution->lineEdit()->setValidator(validator);
-	ui->advOutRescale->lineEdit()->setValidator(validator);
-	ui->advOutRecRescale->lineEdit()->setValidator(validator);
 	ui->advOutFFRescale->lineEdit()->setValidator(validator);
 
-	connect(ui->useStreamKeyAdv, &QCheckBox::clicked, this, &OBSBasicSettings::UseStreamKeyAdvClicked);
-
-	connect(ui->simpleOutStrAEncoder, &QComboBox::currentIndexChanged, this,
-		&OBSBasicSettings::SimpleStreamAudioEncoderChanged);
 	connect(ui->advOutAEncoder, &QComboBox::currentIndexChanged, this, &OBSBasicSettings::AdvAudioEncodersChanged);
 	connect(ui->advOutRecAEncoder, &QComboBox::currentIndexChanged, this,
 		&OBSBasicSettings::AdvAudioEncodersChanged);
 	{
-		QToolButton *track_modes[] = {ui->advOutTrack1BitrateMode, ui->advOutTrack2BitrateMode, ui->advOutTrack3BitrateMode,
-		                              ui->advOutTrack4BitrateMode, ui->advOutTrack5BitrateMode, ui->advOutTrack6BitrateMode};
+		QToolButton *track_modes[] = {ui->advOutTrack1BitrateMode, ui->advOutTrack2BitrateMode,
+					      ui->advOutTrack3BitrateMode, ui->advOutTrack4BitrateMode,
+					      ui->advOutTrack5BitrateMode, ui->advOutTrack6BitrateMode};
 		for (auto *mode : track_modes)
 			connect(mode, &QToolButton::toggled, this, &OBSBasicSettings::AdvTrackBitrateModeChanged);
 	}
 
 	UpdateAudioWarnings();
 	UpdateAdvNetworkGroup();
-
-	UpdateSimpleAudioBitrateModeUI();
 
 	ui->audioMsg->setVisible(false);
 	ui->advancedMsg->setVisible(false);
@@ -965,6 +863,16 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 
 OBSBasicSettings::~OBSBasicSettings()
 {
+	/* The destinations page stages its [Stream-<id>] keys in memory (StreamingDestinations::
+	 * setStagingProfileKeys), so a close that never reached Apply drops them - and a drop is a thing that
+	 * happened: this line beside the profile file's unchanged bytes is the witness a case asserts and the
+	 * reader's proof that the card they just edited was never written (AGENTS 9.14). A successful Apply
+	 * emptied the record inside Save(), so the honest close says nothing here. */
+	if (const size_t dropped = destinationEdits.stagedProfileKeyCount())
+		blog(LOG_INFO,
+		     "streaming destinations: the page closed without Apply - %zu card key(s) the page staged are dropped",
+		     dropped);
+
 	delete ui->filenameFormatting->completer();
 	main->EnableOutputs(true);
 
@@ -1010,19 +918,6 @@ void OBSBasicSettings::SaveSpinBox(QSpinBox *widget, const char *section, const 
 		config_set_int(main->Config(), section, value, widget->value());
 }
 
-void OBSBasicSettings::SaveText(QPlainTextEdit *widget, const char *section, const char *value)
-{
-	if (!WidgetChanged(widget))
-		return;
-
-	auto utf8 = widget->toPlainText().toUtf8();
-
-	OBSDataAutoRelease safe_text = obs_data_create();
-	obs_data_set_string(safe_text, "text", utf8.constData());
-
-	config_set_string(main->Config(), section, value, obs_data_get_json(safe_text));
-}
-
 std::string DeserializeConfigText(const char *value)
 {
 	OBSDataAutoRelease data = obs_data_create_from_json(value);
@@ -1065,26 +960,13 @@ void OBSBasicSettings::LoadFormats()
 
 	ui->advOutFFFormat->blockSignals(false);
 
-	ui->simpleOutRecFormat->addItem(FORMAT_STR("FLV"), "flv");
-	ui->simpleOutRecFormat->addItem(FORMAT_STR("MKV"), "mkv");
-	ui->simpleOutRecFormat->addItem(FORMAT_STR("MP4"), "mp4");
-	ui->simpleOutRecFormat->addItem(FORMAT_STR("MOV"), "mov");
-	ui->simpleOutRecFormat->addItem(FORMAT_STR("hMP4"), "hybrid_mp4");
-	ui->simpleOutRecFormat->addItem(FORMAT_STR("hMOV"), "hybrid_mov");
-	ui->simpleOutRecFormat->addItem(FORMAT_STR("fMP4"), "fragmented_mp4");
-	ui->simpleOutRecFormat->addItem(FORMAT_STR("fMOV"), "fragmented_mov");
-	ui->simpleOutRecFormat->addItem(FORMAT_STR("TS"), "mpegts");
-
-	ui->advOutRecFormat->addItem(FORMAT_STR("FLV"), "flv");
-	ui->advOutRecFormat->addItem(FORMAT_STR("MKV"), "mkv");
-	ui->advOutRecFormat->addItem(FORMAT_STR("MP4"), "mp4");
-	ui->advOutRecFormat->addItem(FORMAT_STR("MOV"), "mov");
-	ui->advOutRecFormat->addItem(FORMAT_STR("hMP4"), "hybrid_mp4");
-	ui->advOutRecFormat->addItem(FORMAT_STR("hMOV"), "hybrid_mov");
-	ui->advOutRecFormat->addItem(FORMAT_STR("fMP4"), "fragmented_mp4");
-	ui->advOutRecFormat->addItem(FORMAT_STR("fMOV"), "fragmented_mov");
-	ui->advOutRecFormat->addItem(FORMAT_STR("TS"), "mpegts");
-	ui->advOutRecFormat->addItem(FORMAT_STR("HLS"), "hls");
+	/* The recording containers this build offers moved onto the profile recorder's card together with
+	 * the container field itself (B25): BuildRecordingCard() in OBSBasicSettings_Recordings.cpp builds
+	 * them now, from these same locale entries, and the list stays the deliberate one - MP4, MOV and
+	 * the two fragmented names are not on it (they are the hybrid entries written by the ffmpeg muxer,
+	 * whose unfinished file is unrecoverable: one recorder, one MP4), and a profile that still names one
+	 * shows on the card in the page's own retired words, untouched, because hiding a choice is not a
+	 * licence to change what a person recorded with. */
 
 #undef FORMAT_STR
 }
@@ -1436,8 +1318,6 @@ static const size_t numVals = sizeof(vals) / sizeof(double);
 
 void OBSBasicSettings::ResetDownscales(uint32_t cx, uint32_t cy, bool ignoreAllSignals)
 {
-	QString advRescale;
-	QString advRecRescale;
 	QString advFFRescale;
 	QString oldOutputRes;
 	string bestScale;
@@ -1445,8 +1325,6 @@ void OBSBasicSettings::ResetDownscales(uint32_t cx, uint32_t cy, bool ignoreAllS
 	uint32_t out_cx = outputCX;
 	uint32_t out_cy = outputCY;
 
-	advRescale = ui->advOutRescale->lineEdit()->text();
-	advRecRescale = ui->advOutRecRescale->lineEdit()->text();
 	advFFRescale = ui->advOutFFRescale->lineEdit()->text();
 
 	bool lockedOutputRes = !ui->outputResolution->isEditable();
@@ -1456,12 +1334,8 @@ void OBSBasicSettings::ResetDownscales(uint32_t cx, uint32_t cy, bool ignoreAllS
 		ui->outputResolution->clear();
 	}
 	if (ignoreAllSignals) {
-		ui->advOutRescale->blockSignals(true);
-		ui->advOutRecRescale->blockSignals(true);
 		ui->advOutFFRescale->blockSignals(true);
 	}
-	ui->advOutRescale->clear();
-	ui->advOutRecRescale->clear();
 	ui->advOutFFRescale->clear();
 
 	if (!out_cx || !out_cy) {
@@ -1487,8 +1361,6 @@ void OBSBasicSettings::ResetDownscales(uint32_t cx, uint32_t cy, bool ignoreAllS
 		string outRes = ResString(outDownscaleCX, outDownscaleCY);
 		if (!lockedOutputRes)
 			ui->outputResolution->addItem(res.c_str());
-		ui->advOutRescale->addItem(outRes.c_str());
-		ui->advOutRecRescale->addItem(outRes.c_str());
 		ui->advOutFFRescale->addItem(outRes.c_str());
 
 		/* always try to find the closest output resolution to the
@@ -1526,21 +1398,64 @@ void OBSBasicSettings::ResetDownscales(uint32_t cx, uint32_t cy, bool ignoreAllS
 		}
 	}
 
-	if (advRescale.isEmpty())
-		advRescale = res.c_str();
-	if (advRecRescale.isEmpty())
-		advRecRescale = res.c_str();
 	if (advFFRescale.isEmpty())
 		advFFRescale = res.c_str();
 
-	ui->advOutRescale->lineEdit()->setText(advRescale);
-	ui->advOutRecRescale->lineEdit()->setText(advRecRescale);
 	ui->advOutFFRescale->lineEdit()->setText(advFFRescale);
 
 	if (ignoreAllSignals) {
-		ui->advOutRescale->blockSignals(false);
-		ui->advOutRecRescale->blockSignals(false);
 		ui->advOutFFRescale->blockSignals(false);
+	}
+}
+
+/* The resolution list of a rendition's shape, from the canvas: the same factors and the same masks
+ * `ResetDownscales` applies to the advanced output's Rescale Output combo, deduplicated (1.25 and 1/0.8
+ * land on one picture on a 4K canvas). The entry's data is its own text, which is the spelling
+ * `SizeEntryText` writes, the validator accepts and the encoder definition stores.
+ *
+ * The list is the **canvas** divided, not the output resolution: a definition names the picture the
+ * encoder is made at (ApplyEncoderShapeSize -> obs_encoder_set_scaled_size), so its base is the session's
+ * canvas, which is the number the pane measures a request against. */
+void AppendShapeResolutionEntries(QComboBox *combo, uint32_t cx, uint32_t cy)
+{
+	for (size_t idx = 0; idx < numVals; idx++) {
+		const uint32_t downscaleCX = uint32_t(double(cx) / vals[idx]) & 0xFFFFFFFC;
+		const uint32_t downscaleCY = uint32_t(double(cy) / vals[idx]) & 0xFFFFFFFE;
+		const QString res = QString::fromStdString(ResString(downscaleCX, downscaleCY));
+		if (combo->findData(res) >= 0)
+			continue;
+		combo->addItem(res, res);
+	}
+}
+
+/* The frame-rate list of a rendition's shape: the session's rate divided by an integer, from 1 up to 128
+ * while the result stays at or above 5 fps. A divisor is the **only** mechanism by which an encoder runs
+ * slower than the session (`obs_encoder_set_frame_rate_divisor`, and EncoderShapeFrameRateDivisor for the
+ * multitrack path), so a rate that is not the session's rate divided by an integer is not deliverable and
+ * is not in the list - which is why the pane adds the definition's own pair as an extra entry when a
+ * fetched ladder row names one.
+ *
+ * The text is the rate for the eye (an integer when it is one, two decimals when it is not: 59.94/2 is
+ * "29.97"); the data is the divisor, which is what the consumer applies. The advanced output's Stream and
+ * Record FPS combos and the encoder-definition pane's shape row share this one loop. */
+void AppendShapeFrameRateEntries(QComboBox *combo, double base_fps)
+{
+	if (base_fps <= 0.0)
+		base_fps = 30.0;
+
+	constexpr double min_fps = 5.0;
+	constexpr uint32_t max_divisor = 128;
+
+	for (uint32_t d = 1; d <= max_divisor; d++) {
+		const double val = base_fps / (double)d;
+		if (d > 1 && val < min_fps)
+			break;
+		QString text;
+		if (qAbs(val - (double)qRound(val)) < 0.005)
+			text = QString::number(qRound(val));
+		else
+			text = QString::number(val, 'f', 2);
+		combo->addItem(text, (int)d);
 	}
 }
 
@@ -1566,7 +1481,7 @@ void OBSBasicSettings::LoadDownscaleFilters()
 		ui->downscaleFilter->addItem(QTStr("Basic.Settings.Video.DownscaleFilter.BilinearLowQuality"),
 					     QT_UTF8("bilinear_lowres"));
 		ui->downscaleFilter->addItem(QTStr("Basic.Settings.Video.DownscaleFilter.IntegerArea"),
-				     QT_UTF8("integer_area"));
+					     QT_UTF8("integer_area"));
 
 		if (downscaleFilter == "bilinear")
 			ui->downscaleFilter->setCurrentIndex(0);
@@ -1705,43 +1620,12 @@ double OBSBasicSettings::GetBaseFpsFromWidgets() const
 
 void OBSBasicSettings::PopulateOutputFpsDropdowns(double base_fps)
 {
-	if (base_fps <= 0.0)
-		base_fps = 30.0;
-
-	constexpr double min_fps = 5.0;
-	constexpr uint32_t max_divisor = 128;
-
-	auto populate = [this, base_fps](QComboBox *combo, const char *config_key) {
-		int cur_divisor = combo->currentData().toInt();
-		if (cur_divisor < 1)
-			cur_divisor = (int)config_get_uint(main->Config(), "AdvOut", config_key);
-		if (cur_divisor < 1)
-			cur_divisor = 1;
-
-		combo->blockSignals(true);
-		combo->clear();
-
-		for (uint32_t d = 1; ; d++) {
-			if (d > max_divisor)
-				break;
-			double val = base_fps / (double)d;
-			if (d > 1 && val < min_fps)
-				break;
-			QString text;
-			if (qAbs(val - (double)qRound(val)) < 0.005)
-				text = QString::number(qRound(val));
-			else
-				text = QString::number(val, 'f', 2);
-			combo->addItem(text, (int)d);
-		}
-
-		int idx = combo->findData(cur_divisor);
-		combo->setCurrentIndex(idx != -1 ? idx : 0);
-		combo->blockSignals(false);
-	};
-
-	populate(ui->advOutStreamFps, "StreamFpsDivisor");
-	populate(ui->advOutRecFps, "RecFpsDivisor");
+	/* Nothing to populate. advOutStreamFps and advOutRecFps are hidden legacy combos whose [AdvOut]
+	 * divisors are read by nothing (EncoderShapeSource in EncoderPool.hpp), so the definition pane's
+	 * shape row - EncoderShapeFrameRateEntries, which calls the same AppendShapeFrameRateEntries - is the
+	 * only frame-rate list this build offers. The slot stays because the frame-rate change handlers all
+	 * call it; nothing consumes the rate they pass now. */
+	(void)base_fps;
 }
 
 void OBSBasicSettings::LoadVideoSettings()
@@ -1774,115 +1658,6 @@ static inline bool IsSurround(const char *speakers)
 	}
 
 	return false;
-}
-
-void OBSBasicSettings::LoadSimpleOutputSettings()
-{
-	const char *path = config_get_string(main->Config(), "SimpleOutput", "FilePath");
-	bool noSpace = config_get_bool(main->Config(), "SimpleOutput", "FileNameWithoutSpace");
-	const char *format = config_get_string(main->Config(), "SimpleOutput", "RecFormat2");
-	int videoBitrate = config_get_uint(main->Config(), "SimpleOutput", "VBitrate");
-	const char *streamEnc = config_get_string(main->Config(), "SimpleOutput", "StreamEncoder");
-	const char *streamAudioEnc = config_get_string(main->Config(), "SimpleOutput", "StreamAudioEncoder");
-	int audioBitrate = config_get_uint(main->Config(), "SimpleOutput", "ABitrate");
-	bool advanced = config_get_bool(main->Config(), "SimpleOutput", "UseAdvanced");
-	const char *preset = config_get_string(main->Config(), "SimpleOutput", "Preset");
-	const char *qsvPreset = config_get_string(main->Config(), "SimpleOutput", "QSVPreset");
-	const char *nvPreset = config_get_string(main->Config(), "SimpleOutput", "NVENCPreset2");
-	const char *amdPreset = config_get_string(main->Config(), "SimpleOutput", "AMDPreset");
-	const char *amdAV1Preset = config_get_string(main->Config(), "SimpleOutput", "AMDAV1Preset");
-	const char *custom = config_get_string(main->Config(), "SimpleOutput", "x264Settings");
-	const char *recQual = config_get_string(main->Config(), "SimpleOutput", "RecQuality");
-	const char *recEnc = config_get_string(main->Config(), "SimpleOutput", "RecEncoder");
-	const char *recAudioEnc = config_get_string(main->Config(), "SimpleOutput", "RecAudioEncoder");
-	const char *muxCustom = config_get_string(main->Config(), "SimpleOutput", "MuxerCustom");
-	bool replayBuf = config_get_bool(main->Config(), "SimpleOutput", "RecRB");
-	int rbTime = config_get_int(main->Config(), "SimpleOutput", "RecRBTime");
-	int rbSize = config_get_int(main->Config(), "SimpleOutput", "RecRBSize");
-	int tracks = config_get_int(main->Config(), "SimpleOutput", "RecTracks");
-
-	ui->simpleOutRecTrack1->setChecked(tracks & (1 << 0));
-	ui->simpleOutRecTrack2->setChecked(tracks & (1 << 1));
-	ui->simpleOutRecTrack3->setChecked(tracks & (1 << 2));
-	ui->simpleOutRecTrack4->setChecked(tracks & (1 << 3));
-	ui->simpleOutRecTrack5->setChecked(tracks & (1 << 4));
-	ui->simpleOutRecTrack6->setChecked(tracks & (1 << 5));
-
-	curPreset = preset;
-	curQSVPreset = qsvPreset;
-	curNVENCPreset = nvPreset;
-	curAMDPreset = amdPreset;
-	curAMDAV1Preset = amdAV1Preset;
-
-	bool isOpus = strcmp(streamAudioEnc, "opus") == 0;
-	audioBitrate = isOpus ? FindClosestAvailableSimpleOpusBitrate(audioBitrate)
-			      : FindClosestAvailableSimpleAACBitrate(audioBitrate);
-
-	ui->simpleOutputPath->setText(path);
-	ui->simpleNoSpace->setChecked(noSpace);
-	ui->simpleOutputVBitrate->setValue(videoBitrate);
-
-	int idx = ui->simpleOutRecFormat->findData(format);
-	ui->simpleOutRecFormat->setCurrentIndex(idx);
-
-	PopulateSimpleBitrates(ui->simpleOutputABitrate, isOpus);
-
-	const char *speakers = config_get_string(main->Config(), "Audio", "ChannelSetup");
-
-	// restrict list of bitrates when multichannel is OFF
-	if (!IsSurround(speakers))
-		RestrictResetBitrates({ui->simpleOutputABitrate}, 320);
-
-	SetComboByName(ui->simpleOutputABitrate, std::to_string(audioBitrate).c_str());
-
-	ui->simpleOutAdvanced->setChecked(advanced);
-	ui->simpleOutCustom->setText(custom);
-
-	idx = ui->simpleOutRecQuality->findData(QString(recQual));
-	if (idx == -1)
-		idx = 0;
-	ui->simpleOutRecQuality->setCurrentIndex(idx);
-
-	idx = ui->simpleOutStrEncoder->findData(QString(streamEnc));
-	if (idx == -1)
-		idx = 0;
-	ui->simpleOutStrEncoder->setCurrentIndex(idx);
-
-	idx = ui->simpleOutStrAEncoder->findData(QString(streamAudioEnc));
-	if (idx == -1)
-		idx = 0;
-	ui->simpleOutStrAEncoder->setCurrentIndex(idx);
-
-	idx = ui->simpleOutRecEncoder->findData(QString(recEnc));
-	ui->simpleOutRecEncoder->setCurrentIndex(idx);
-
-	idx = ui->simpleOutRecAEncoder->findData(QString(recAudioEnc));
-	ui->simpleOutRecAEncoder->setCurrentIndex(idx);
-
-	const char *abitrateMode = config_get_string(main->Config(), "SimpleOutput", "ABitrateMode");
-	bool vbr_mode = strcmp(abitrateMode, "VBR") == 0;
-	int aquality = (int)config_get_int(main->Config(), "SimpleOutput", "AQualityTarget");
-	if (!vbr_mode && aquality <= 0)
-		aquality = 127; // legacy config: keep the default until VBR is first used
-	if (aquality < 0)
-		aquality = 0;
-	if (aquality > 127)
-		aquality = 127;
-	ui->simpleOutputAQuality->setValue(aquality);
-
-	{
-		QSignalBlocker blocker(ui->simpleOutputABitrateMode);
-		ui->simpleOutputABitrateMode->setChecked(vbr_mode);
-	}
-	UpdateSimpleAudioBitrateModeUI();
-
-	ui->simpleOutMuxCustom->setText(muxCustom);
-
-	ui->simpleReplayBuf->setChecked(replayBuf);
-	ui->simpleRBSecMax->setValue(rbTime);
-	ui->simpleRBMegsMax->setValue(rbSize);
-
-	SimpleStreamingEncoderChanged();
 }
 
 static inline QString makeFormatToolTip()
@@ -1920,16 +1695,8 @@ static inline QString makeFormatToolTip()
 
 void OBSBasicSettings::LoadAdvOutputStreamingSettings()
 {
-	const char *rescaleRes = config_get_string(main->Config(), "AdvOut", "RescaleRes");
-	int rescaleFilter = config_get_int(main->Config(), "AdvOut", "RescaleFilter");
 	int trackIndex = config_get_int(main->Config(), "AdvOut", "TrackIndex");
 	int audioMixes = config_get_int(main->Config(), "AdvOut", "StreamMultiTrackAudioMixes");
-	ui->advOutRescale->setEnabled(rescaleFilter != OBS_SCALE_DISABLE);
-	ui->advOutRescale->setCurrentText(rescaleRes);
-
-	int idx = ui->advOutRescaleFilter->findData(rescaleFilter);
-	if (idx != -1)
-		ui->advOutRescaleFilter->setCurrentIndex(idx);
 
 	QStringList specList = QTStr("FilenameFormatting.completer").split(QRegularExpression("\n"));
 	QCompleter *specCompleter = new QCompleter(specList);
@@ -1965,10 +1732,48 @@ void OBSBasicSettings::LoadAdvOutputStreamingSettings()
 	ui->advOutMultiTrack5->setChecked(audioMixes & (1 << 4));
 	ui->advOutMultiTrack6->setChecked(audioMixes & (1 << 5));
 
-	obs_service_t *service_obj = main->GetService();
-	const char *protocol = nullptr;
-	protocol = obs_service_get_protocol(service_obj);
-	SwapMultiTrack(protocol);
+	const char *protocol = obs_service_get_protocol(main->GetService());
+	/* The checklist is profile-wide and the endpoints are not, so the rule is answered for every
+	 * endpoint in play: the app's own service, plus each destination's. A page that hides the multi-mix
+	 * list because the profile's endpoint is WHIP blocks the user's RTMP destination - a control they
+	 * cannot reach is not a setting, and tracks are the endpoint's own support, not the GoLive API's
+	 * (AGENTS 9.2, 3e). A destination whose endpoint carries one mix says so on its card. */
+	bool multiTrackCapable = AllowsMultiTrack(protocol);
+	if (!multiTrackCapable) {
+		auto &dests = main->Destinations();
+		for (const auto &dest : dests.destinations()) {
+			if (dest.enabled && dests.allowsMultiTrackAudio(dest.id)) {
+				multiTrackCapable = true;
+				break;
+			}
+		}
+	}
+	SwapMultiTrack(multiTrackCapable);
+}
+
+/* Every encoder property form of this dialog is built through CreateEncoderPropertyView below, so the app's
+ * rule about which of a codec's own controls it offers is applied in this one place rather than at each call
+ * site (AGENTS 9.2: a field the card does not render is a field the user cannot set - which also means a
+ * field must not be rendered when nothing consumes its value; the encoder-definition form, the destination
+ * card's ladder-override forms and the advanced stream/record panes all answer through here).
+ *
+ * The callback has the same shape as obs_get_encoder_properties(), which is what OBSPropertiesView calls on
+ * reload - taking the fetch over is therefore the whole hook, and a form cannot be built around it. */
+static obs_properties_t *EncoderFormProperties(void *param)
+{
+	const char *encoder = static_cast<const char *>(param);
+	obs_properties_t *props = obs_get_encoder_properties(encoder);
+
+	EncoderPool::pruneRetiredAudioProperties(props, encoder);
+
+	/* The codec's two typed headroom numbers, out of **every** encoder form this dialog builds -
+	 * which is the point of doing it here rather than at one call site: the definition pane, both
+	 * property views on a destination card and the advanced Streaming/Recording panes all reach the
+	 * plugin through this callback, so the pair cannot survive on the one surface whose row was
+	 * forgotten. What replaces them is CreateEncoderHeadroomRow, and it writes the same two keys. */
+	EncoderPool::pruneHeadroomProperties(props, encoder);
+
+	return props;
 }
 
 OBSPropertiesView *OBSBasicSettings::CreateEncoderPropertyView(const char *encoder, const char *path, bool changed)
@@ -1989,8 +1794,7 @@ OBSPropertiesView *OBSBasicSettings::CreateEncoderPropertyView(const char *encod
 		}
 	}
 
-	view = new OBSPropertiesView(settings.Get(), encoder, (PropertiesReloadCallback)obs_get_encoder_properties,
-				     170);
+	view = new OBSPropertiesView(settings.Get(), encoder, (PropertiesReloadCallback)EncoderFormProperties, 170);
 	view->setFrameShape(QFrame::NoFrame);
 	view->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
 	view->setProperty("changed", QVariant(changed));
@@ -1998,6 +1802,673 @@ OBSPropertiesView *OBSBasicSettings::CreateEncoderPropertyView(const char *encod
 	QObject::connect(view, &OBSPropertiesView::Changed, this, &OBSBasicSettings::OutputsChanged);
 
 	return view;
+}
+
+OBSPropertiesView *OBSBasicSettings::CreateEncoderPropertyView(const char *encoder, obs_data_t *settings, bool changed)
+{
+	OBSDataAutoRelease defaults = obs_encoder_defaults(encoder);
+	if (settings)
+		obs_data_apply(defaults, settings);
+
+	auto view =
+		new OBSPropertiesView(defaults.Get(), encoder, (PropertiesReloadCallback)EncoderFormProperties, 170);
+	view->setFrameShape(QFrame::NoFrame);
+	view->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
+	view->setProperty("changed", QVariant(changed));
+	view->setScrolling(false);
+	QObject::connect(view, &OBSPropertiesView::Changed, this, &OBSBasicSettings::OutputsChanged);
+
+	return view;
+}
+
+namespace {
+
+/* A picture the encoder may be switched to while it runs, in the shape the headroom box offers it. */
+struct HeadroomRendition {
+	uint32_t width;
+	uint32_t height;
+};
+
+/* The sizes the box lists, biggest first: the eight asked for on 2026-12-12 ("populate the entries below from
+ * 8k downwards"), 8K down to 640x360. They are a convenience now and no longer a fence - the box is editable, so
+ * a size the list does not carry is typed rather than hunted for in a hand-made file. What stays retired is the
+ * codec's TWO numbers: one box cannot end up with a width and no height, which is the unusable half-reservation
+ * the closed list was built to make untypeable, and it is still untypeable because there is one field to
+ * mistype and a validator that will not take a size without both halves.
+ *
+ * The running canvas is deliberately NOT added to the list any more. The head entry now promises "the highest
+ * configured resolution of this video track", which is exactly what the canvas entry said, so keeping both
+ * offered one state twice - and it made the number of rows in this list a fact about the machine rather than
+ * about the app (AGENTS 9.9), which is what a gate must never have to guess. */
+const HeadroomRendition headroom_renditions[] = {
+	{7680, 4320}, {5120, 2880}, {3840, 2160}, {2560, 1440}, {1920, 1080}, {1280, 720}, {960, 540}, {640, 360},
+};
+
+/* The codec's own ceiling: obs_properties_add_int(props, "max_encode_width", ..., 0, 16384, 2) in
+ * plugins/obs-nvenc/nvenc-properties.c - the same bound EncoderShapeWriteResizeHeadroom respects, for the same
+ * reason. Past it the driver has no buffers for the picture the number promises and the session dies at init, so
+ * the row refuses the write and says so rather than storing a value OBS cannot keep (AGENTS 9.14). */
+constexpr uint32_t headroom_ceiling = 16384;
+
+/* The headroom box's own field, for the one behaviour it has to add: the FIRST click shows the list.
+ *
+ * A plain editable QComboBox does the opposite - the press lands in the field, and the list opens only from its
+ * arrow - which asks a person to know the sizes before they have looked at them. The ask of 2026-12-13 was the
+ * natural order instead: "with the first click the drop down list", and after a pick "you are in the field and
+ * can edit it". So a press from someone who does not yet hold the keyboard opens the popup and is eaten, and the
+ * next press - with the keyboard already in the field, which is what picking a row hands over - is the ordinary
+ * one. Without that second half of the rule the field could never be clicked into at all, and a box that cannot
+ * place a cursor cannot edit one digit.
+ *
+ * The combo is read from the parent rather than captured: the row is rebuilt on every layout pass, and
+ * setLineEdit() reparents this widget under the combo that owns it, so the parent IS the owner here and can never
+ * be a pointer to a box that was replaced underneath it. */
+class HeadroomField : public QLineEdit {
+public:
+	using QLineEdit::QLineEdit;
+
+protected:
+	void mousePressEvent(QMouseEvent *event) override
+	{
+		QComboBox *box = qobject_cast<QComboBox *>(parentWidget());
+		/* "Is the list already up" is asked of the popup view: this Qt's QComboBox carries no
+		 * isPopupVisible() (read off the deployed header rather than trusted from memory - the first version of
+		 * this line assumed the newer API and the compile is what said so). */
+		QAbstractItemView *list = box ? box->view() : nullptr;
+		/* And the view does not exist until the box has shown a popup once, so a null view IS "not open" -
+		 * reading it as "open" is why the first click did nothing at all on a box nobody had opened yet
+		 * (measured 2026-12-13: first_click_opened=no on the gate's own reading). */
+		const bool popupUp = list && list->isVisible();
+		/* Every press answers for itself: a visit that ends between the press and its release (the window
+		 * lost activation, the pointer left the row) must not leave a list owed to nobody. */
+		openOnRelease = false;
+		if (box && event->button() == Qt::LeftButton && !openedOnce && !hasFocus() && !popupUp) {
+			/* The decision is taken here, while the press still knows what the visit looked like; the OPENING of the
+			* list belongs to the release below. A list shown while the button is still DOWN is placed with its current
+			 * row under the cursor, and the release of that very click then belongs to the list - so one click both
+				 * opened the list and chose the size under the pointer. The (auto) mark vanished and the keyboard went with
+				 * the dismissed popup (the report of 2026-12-13: "auto vanished and the focus of the box too"): a widget may
+				 * not open a popup from inside its own press handler - opening a list and picking a row are two gestures. */
+			/* The base handler, at the bottom of this function, runs FIRST and ALWAYS: QLineEdit::mousePressEvent is the
+			* handler that takes the keyboard (its handleMousePress calls setFocus) and places the cursor, so swallowing
+			* the press to open a list left a field the person could not type into - the first click focused nothing. */
+			openOnRelease = true; /* the release, below, is where the list opens - never inside a press */
+			/* Armed is not the same as delivered, and the gate has to be able to tell the two apart. */
+			setProperty("propHeadroomOpenArmed", property("propHeadroomOpenArmed").toInt() + 1);
+		}
+		QLineEdit::mousePressEvent(event);
+		/* The gate's witness, and a CODE fact rather than a desktop one: whether the popup then became visible
+		 * is a reading a run that never raises its window cannot make (AGENTS 9.10), so this counts the half
+		 * the widget itself controls - that its own class let the line edit see the press. */
+		setProperty("propHeadroomPressHandled", property("propHeadroomPressHandled").toInt() + 1);
+	}
+
+	void mouseReleaseEvent(QMouseEvent *event) override
+	{
+		/* The click, not the press, is the gesture a person perceives, so this is where the promise "with the
+		 * first click the drop down list" is kept - and it is kept with NO button held. Qt then has no release
+		 * of an earlier gesture left to hand to the list, the row that came up under the cursor stays
+		 * unchosen, and the keyboard the base press handler already took stays with the field the list is
+		 * attached to. Doing this in the press is what cost both, and the gate clicks the field to prove it. */
+		const bool open = openOnRelease;
+		/* The two counters that separate the halves of a click for the gate: did the release reach this widget
+		 * at all (a synthetic gesture can deliver the press and lose the release), and did it reach it with a
+		 * list still owed? Without them, "the field decided not to open" and "the click never happened" are
+		 * the same reading - and only one of them is a bug in the field. */
+		setProperty("propHeadroomReleaseSeen", property("propHeadroomReleaseSeen").toInt() + 1);
+		setProperty("propHeadroomReleaseArmed", open ? 1 : 0);
+		openOnRelease = false;
+		QLineEdit::mouseReleaseEvent(event);
+		if (!open)
+			return;
+		if (QComboBox *box = qobject_cast<QComboBox *>(parentWidget())) {
+			openedOnce =
+				true; /* of this visit: the next press places a cursor, as any ordinary press does */
+			setProperty("propHeadroomOpenedOnClick", property("propHeadroomOpenedOnClick").toInt() + 1);
+			box->showPopup();
+		}
+	}
+
+	void focusOutEvent(QFocusEvent *event) override
+	{
+		/* Handing the keyboard over ends the visit: the next time the field is reached from outside, the
+		 * first click is again the look-at-the-list click. */
+		openedOnce = false;
+		openOnRelease =
+			false; /* a visit can end between the press and its release; nothing is owed to it then */
+		QLineEdit::focusOutEvent(event);
+	}
+
+private:
+	/* The rule is the FIRST click, not every click: a field that opened its list on each press could never be
+	 * clicked into, so a person could not place a cursor to correct one digit. Once this visit has looked at
+	 * the list, presses behave the ordinary Qt way. */
+	bool openedOnce = false;
+	/* The press decides and the release performs, because a popup opened while the button is still down takes
+	 * that release as a pick on whatever row Qt aligned under the cursor. */
+	bool openOnRelease = false;
+};
+
+/* The (auto) mark, and the one thing it may never do: change the row's geometry.
+ *
+ * The first version was a plain QLabel the row hid and showed, and that is what broke the row under the fingers.
+ * A person arrowing through the list, or typing a size the list already holds, moves the row from "this number is
+ * OBS's" to "this number is mine" - which hid the label, and hiding a widget invalidates its layout: the grid
+ * column the mark occupied collapsed, the combo was resized, and Qt dismisses a QComboBox popup the moment its
+ * combo moves or changes size, taking the keyboard with it. The report of 2026-12-13 named the symptom exactly:
+ * "as soon as you type or try to use the drop down the auto disappears causing the UI to rebuild making the drop
+ * down and field losing focus". A mark that moves the control it labels is not a mark - it is a defect with a
+ * label on it, and it prices itself at the exact moment the person is mid-gesture.
+ *
+ * So this widget takes its geometry ONCE, from its own text, and keeps it for life: nothing here calls
+ * setVisible() or setText() after construction, and the shown/hidden state is a flag that paintEvent honours. The
+ * rect stays occupied, so the column keeps its width and the combo never moves; the pixels come and go with a
+ * repaint, which is the only kind of change a widget may make under an open popup. (AGENTS 9.18 read the same
+ * wall from the other side: an explicit size beats every policy - here it is an explicit fixed size, held by the
+ * widget that has to survive the restatement rather than by the consumer that triggers it.)
+ *
+ * The state is published as a property, which is the channel the probe reads (AGENTS 8 rule 2): isVisible() is
+ * now permanently true - that IS the fix - so `mark_shown=` carries the state and `mark_in_layout=` is the proof
+ * that nothing hid it. Painting nothing rather than hiding keeps the vacated rect the colour of the row around it:
+ * Qt still fills the background of a widget that does not claim opacity, which is what an empty label looked like
+ * when it was hidden by setVisible. */
+class HeadroomMark : public QLabel {
+public:
+	explicit HeadroomMark(const QString &text, QWidget *parent = nullptr) : QLabel(text, parent)
+	{
+		const QSize footprint = sizeHint(); /* the text is set, so this hint IS the mark */
+		setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+		setMinimumSize(footprint);
+		setMaximumSize(footprint);
+		/* It sits beside a field whose whole job is to be clicked; a press that landed on the mark would
+		 * otherwise be eaten by a label that does nothing. */
+		setAttribute(Qt::WA_TransparentForMouseEvents, true);
+		/* Construction is not a transition (AGENTS 9.19): the row's state writer decides whether the mark
+		 * is up, and it starts down because the head entry has not been read yet. */
+		setProperty("propHeadroomMarkShown", false);
+	}
+
+	void setMarkShown(bool shown)
+	{
+		if (markShown() == shown)
+			return; /* the same state is not a change: not even a repaint is owed */
+		setProperty("propHeadroomMarkShown", shown);
+		update();
+	}
+
+	bool markShown() const { return property("propHeadroomMarkShown").toBool(); }
+
+protected:
+	void paintEvent(QPaintEvent *event) override
+	{
+		if (!markShown()) {
+			event->accept(); /* no pixels: the footprint stays, the text goes */
+			return;
+		}
+		QLabel::paintEvent(event);
+	}
+};
+
+/* The row itself, built fresh by the form on every layout pass (OBSPropertiesView::AddConsumerRow) - see
+ * OBSBasicSettings::InstallEncoderHeadroomRow for who asks for it and where it lands. Rebuilding it is free
+ * because it holds no state of its own: the pick is read from the view's settings object each time, which is
+ * also the object the plugin's own widgets write and the surface above persists. */
+QWidget *BuildEncoderHeadroomRow(OBSPropertiesView *view, const QString &objectName,
+				 const std::function<QSize()> &trackFloor,
+				 const std::shared_ptr<EncoderHeadroomRowHandle> &handle)
+{
+	/* The one object this surface persists: the view holds it, and every staging path already reads
+	 * it - the card copies its JSON into the definition, the advanced panes save it to
+	 * streamEncoder.json / recordEncoder.json, the pool pane stages it on Apply. Writing anywhere
+	 * else would make this the one control on the page whose edit is remembered differently
+	 * (AGENTS 9.14), and reading a second copy would let the box and the encode drift. */
+	obs_data_t *settings = view->GetSettings();
+
+	uint32_t storedW = 0;
+	uint32_t storedH = 0;
+	EncoderPool::readHeadroom(settings, storedW, storedH);
+
+	/* The largest picture this encode can be asked to run: what OBS has buffers for while the box sits on its
+	 * head entry, and the size a smaller buffer is measured against - so a pick under it is named instead of
+	 * quietly raised (AGENTS 9.14: a request that cannot be honoured is spoken).
+	 *
+	 * It comes from the consumer's provider, which reads the STAGED definition (AGENTS 9.1: the value lives at
+	 * the scope the UI exposes it, and a card that read the saved one would drift against the fields the
+	 * person is editing). A surface with no definition - the profile's two encoder panes - leaves the provider
+	 * empty and gets the frame the pipeline produces, which is the only picture that encode can run. Either
+	 * way the arithmetic is EncoderShapeResizeHeadroomFloor's, the one the create path reserves with. */
+	auto floorSize = [trackFloor]() {
+		QSize floor = trackFloor ? trackFloor() : EncoderShapeResizeHeadroomFloor(nullptr);
+		if (floor.isEmpty()) {
+			/* No mix to ask (a form built while the video thread has no output yet): fall back to the
+			 * canvas base, the number this row compared itself against before the pair was published. */
+			struct obs_video_info ovi;
+			if (obs_get_video_info(&ovi))
+				floor = QSize(static_cast<int>(ovi.base_width), static_cast<int>(ovi.base_height));
+		}
+		return floor;
+	};
+
+	auto *box = new QWidget;
+	box->setObjectName(objectName + QStringLiteral("Box"));
+
+	auto *grid = new QGridLayout(box);
+	grid->setContentsMargins(0, 0, 0, 0);
+	grid->setHorizontalSpacing(10);
+	grid->setVerticalSpacing(2);
+
+	auto *label = new QLabel(QTStr("Basic.Settings.Output.Encoder.Headroom"));
+	label->setObjectName(objectName + QStringLiteral("Label"));
+
+	auto *combo = new QComboBox;
+	combo->setObjectName(objectName);
+	/* Typable, like the box the Rescale output resolution uses (advOutFFRescale): the list carries the sizes
+	 * anyone would reach for, the keyboard carries the one picture this encode actually wants.
+	 *
+	 * setEditable() belongs here, at construction. RecreateOutputResolutionWidget() has to tear a combo down
+	 * and build a new one to make it editable, because setEditable() on a widget OBS's stylesheet has already
+	 * polished leaves an unstyled line edit; a row the form builds and only then shows is the other case - the
+	 * one advOutFFRescale itself ships, whose editable=true arrives from setupUi.
+	 *
+	 * NoInsert, because a typed value is a commit and not an entry: a list that grew on every Enter is one
+	 * control holding two lists again (AGENTS 9.11). */
+	combo->setEditable(true);
+	combo->setInsertPolicy(QComboBox::NoInsert);
+	combo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+	combo->setMinimumContentsLength(9);
+	combo->setMinimumWidth(0); /* the column's budget is the consumer's, not the list's (AGENTS 9.18) */
+	combo->setToolTip(QTStr("Basic.Settings.Output.Encoder.Headroom.ToolTip"));
+
+	/* The field is this row's own widget rather than the anonymous one QComboBox builds for itself, because
+	 * the click behaviour the user asked for lives on the field (see HeadroomField) and setLineEdit() is the
+	 * documented place to put one. The combo takes ownership, so it dies with the row it belongs to.
+	 *
+	 * The very pattern the two resolution boxes on the Video page give their line edits, so the half of a size
+	 * that cannot be typed is the half that cannot be stored - the defect the pair of number boxes used to
+	 * ship. Parented to the COMBO and not to the dialog: this row is rebuilt on every layout pass, and a
+	 * validator owned by the dialog would accumulate one per rebuild - the exit counter of AGENTS 9.17 counts
+	 * precisely that shape of mistake. */
+	auto *field = new HeadroomField(combo);
+	combo->setLineEdit(field);
+	field->setValidator(
+		new QRegularExpressionValidator(QRegularExpression(QStringLiteral("\\d{1,5}x\\d{1,5}")), combo));
+
+	/* Named, so the box the fingers write into is reachable: the probe's type:/text:/focus: verbs resolve a
+	 * QLineEdit by object name and a QComboBox hands out an anonymous line edit (AGENTS 8 rule 4 - a widget a
+	 * case cannot name is a widget a case cannot drive, only admire). */
+	field->setObjectName(objectName + QStringLiteral("Edit"));
+
+	auto *note = new QLabel;
+	note->setObjectName(objectName + QStringLiteral("Note"));
+	note->setWordWrap(true);
+
+	/* The mark that says "this number is OBS's, not yours". It sits BESIDE the field rather than inside it
+	 * because this Qt's QLineEdit offers no prefix or suffix (checked against the deployed headers), and the
+	 * other choice - writing the sentence into the field - is exactly what the ask of 2026-12-13 retired: the
+	 * editable string holds a size and nothing else. It is a HeadroomMark rather than a QLabel because the
+	 * row's restatements must not be able to move the combo: see that class for the gesture it fixes. */
+	auto *mark = new HeadroomMark(QTStr("Basic.Settings.Output.Encoder.Headroom.AutoMark"));
+	mark->setObjectName(objectName + QStringLiteral("Mark"));
+
+	combo->blockSignals(true); /* populating is not an edit: it must not stage anything (AGENTS 9.19) */
+	const QString autoText = QTStr("Basic.Settings.Output.Encoder.Headroom.Auto");
+	combo->addItem(autoText, QSize(0, 0));
+
+	qsizetype selectedIndex = 0; /* 0 = the head entry: OBS sizes the buffers itself */
+	for (const HeadroomRendition &rendition : headroom_renditions) {
+		const QSize size(static_cast<int>(rendition.width), static_cast<int>(rendition.height));
+		combo->addItem(QStringLiteral("%1x%2").arg(rendition.width).arg(rendition.height), size);
+		if (size.width() == static_cast<int>(storedW) && size.height() == static_cast<int>(storedH))
+			selectedIndex = combo->count() - 1;
+	}
+
+	/* A stored pair the list does not hold stays reachable, and says what it is. The file is the
+	 * interface between runs, sessions and hand-edits - and, now that the box takes a keyboard, between
+	 * the size a person meant to type and the one they finished typing. A value that simply vanished from
+	 * the box would be one the user can neither see nor clear (9.11's shape, arriving from the other side);
+	 * the marker travels with it because an unmarked row would offer one number twice, once as a rendition and
+	 * once as whatever the file carried. */
+	if (storedW && storedH && selectedIndex == 0) {
+		combo->addItem(QTStr("Basic.Settings.Output.Encoder.Headroom.Stored").arg(storedW).arg(storedH),
+			       QSize(static_cast<int>(storedW), static_cast<int>(storedH)));
+		selectedIndex = combo->count() - 1;
+	}
+	combo->setCurrentIndex(static_cast<int>(selectedIndex));
+	combo->blockSignals(false);
+
+	/* The pair this row has COMMITTED, recorded on the row itself. A reader must be able to ask what is in
+	 * force rather than what the box is showing mid-keystroke: on a typed value there is no item behind the
+	 * words, and the probe's channel has to be the row's own state, not a guess from its index (AGENTS 8
+	 * rule 2 - a green over a channel the widget does not answer on measures nothing). */
+	box->setProperty("propHeadroomW", storedW);
+	box->setProperty("propHeadroomH", storedH);
+
+	auto restateNote = [settings, note, field, box, floorSize](const QString &refusal) {
+		/* The row's two sentences about the value in force, written together so they cannot disagree: the
+		 * line under the box, and the tooltip on the field.
+		 *
+		 * Three kinds of thing get said. A refusal - a size that cannot be one at all, or one past what
+		 * the codec accepts. The clamp warning: a size below what this track already runs reserves nothing
+		 * (AGENTS 9.14: a request that cannot be honoured is spoken, and a silent clamp teaches the person
+		 * the number is decorative). And the reservation itself, which is what the head entry promises and
+		 * what the field therefore carries as a number instead of as the sentence - the ask of 2026-12-13:
+		 * "display the actual resolution that gets used as maximum".
+		 *
+		 * It reads the pair back out of the settings instead of asking the combo, because after a typed
+		 * value there is no item behind the words - the box can be showing 4096x2160 while its index
+		 * still sits on some entry, and a sentence computed from currentData() would describe a
+		 * picture nobody chose. */
+		const QSize floor = floorSize();
+		const uint32_t floorW = static_cast<uint32_t>(qMax(0, floor.width()));
+		const uint32_t floorH = static_cast<uint32_t>(qMax(0, floor.height()));
+		/* Recorded on the row for the probe to read: the number the row is displaying as OBS's own. A gate
+		 * can then hold the digits in the field against the pair that produced them instead of believing a
+		 * sentence the row prints about its own intent (AGENTS 8 rule 2, 9.14). */
+		box->setProperty("propHeadroomFloorW", floorW);
+		box->setProperty("propHeadroomFloorH", floorH);
+
+		uint32_t w = 0;
+		uint32_t h = 0;
+		EncoderPool::readHeadroom(settings, w, h);
+
+		if (!refusal.isEmpty()) {
+			note->setText(refusal);
+		} else if (w == 0 || h == 0) {
+			note->setText(QString()); /* OBS decides, and the tooltip says what that is */
+		} else {
+			const bool under = (floorW || floorH) && (w < floorW || h < floorH);
+			note->setText(under ? QTStr("Basic.Settings.Output.Encoder.Headroom.Below")
+						      .arg(floorW)
+						      .arg(floorH)
+						      .arg(w)
+						      .arg(h)
+					    : QString());
+		}
+
+		/* The pair the codec will actually be created with, half by half, exactly as the create path maxes
+		 * the two sources: a buffer below the track's own picture is not a smaller reservation, it is no
+		 * reservation. Saying the number is the difference between a field the user trusts and one they
+		 * learn to ignore (AGENTS 9.14). */
+		const uint32_t effW = w > floorW ? w : floorW;
+		const uint32_t effH = h > floorH ? h : floorH;
+		if (w == 0 || h == 0) {
+			field->setToolTip(floorW || floorH
+						  ? QTStr("Basic.Settings.Output.Encoder.Headroom.AutoTip")
+							    .arg(QStringLiteral("%1x%2").arg(floorW).arg(floorH))
+						  : QTStr("Basic.Settings.Output.Encoder.Headroom.ToolTip"));
+		} else {
+			field->setToolTip(QTStr("Basic.Settings.Output.Encoder.Headroom.EffectiveTip")
+						  .arg(QStringLiteral("%1x%2").arg(effW).arg(effH))
+						  .arg(QStringLiteral("%1x%2").arg(w).arg(h)));
+		}
+	};
+
+	/* The one write path, for every way a value arrives, and idempotent: the same pair reached by a second
+	 * signal is not an edit, so it neither rewrites the settings nor claims work nobody did - the panes light
+	 * their "uncommitted" flag off exactly this signal (AGENTS 9.12). */
+	auto commit = [settings, view, box](uint32_t w, uint32_t h) {
+		uint32_t curW = 0;
+		uint32_t curH = 0;
+		EncoderPool::readHeadroom(settings, curW, curH);
+		if (curW == w && curH == h) {
+			return;
+		}
+		EncoderPool::writeHeadroom(settings, w, h);
+		/* The form's own changed path - the same signal the codec's widgets fire - so the staging, the
+		 * "settings changed" annotation and the Apply that writes the profile treat this edit exactly like
+		 * any other field of the form. In place: nothing here may rebuild the region the row lives in
+		 * (AGENTS 9.12). */
+		box->setProperty("propHeadroomW", w);
+		box->setProperty("propHeadroomH", h);
+		view->SignalChanged();
+	};
+	/* Text is the source, not the index: a typed size has no item behind it, and a pick writes its own words
+	 * into the line edit - with ONE question asked first, and it is not "what do the digits say" but "did the
+	 * fingers put them there". */
+	auto commitText = [combo, box, restateNote, commit](const QString &raw, bool apply = true) {
+		/* The head entry displays the number the ROW computed - the resolution OBS reserves for itself -
+		 * and a number the row produced is not a claim the person made. Without this question, picking the
+		 * head entry and then clicking away would parse the derived size and write it as an explicit
+		 * reservation: the encode would run exactly the way it would have anyway, and the file would say a
+		 * person chose the pair. Only a keystroke makes the text theirs (QLineEdit::textEdited, which Qt
+		 * does not emit for a programmatic setText), and only picking a row hands it back to the list.
+		 * The answer lives on the row as `propHeadroomTyped`, so the probe reads the cell this code
+		 * decides on rather than a second opinion about it (AGENTS 9.1). */
+		if (!box->property("propHeadroomTyped").toBool() && combo->currentIndex() == 0) {
+			if (apply) {
+				commit(0, 0);
+			}
+			restateNote(QString());
+			return;
+		}
+		const QString text = raw.trimmed();
+		if (text.isEmpty()) {
+			commit(0, 0);
+			restateNote(QString());
+			return;
+		}
+		const int at = combo->findText(text, Qt::MatchFixedString);
+		/* A text the list holds - the head entry, a rendition, or the marked pair the file carried in - commits
+		 * the size the ITEM records rather than a parse of its words. That distinction is what makes Enter
+		 * honest on "2560x1600 (the value stored here)": it keeps that reservation instead of scolding the
+		 * user for a size that was never mistyped. */
+		if (at >= 0) {
+			const QSize pick = combo->itemData(at).toSize();
+			if (!apply) {
+				restateNote(QString());
+				return;
+			}
+			commit(static_cast<uint32_t>(qMax(0, pick.width())),
+			       static_cast<uint32_t>(qMax(0, pick.height())));
+			restateNote(QString());
+			return;
+		}
+		static const QRegularExpression sizeRx(
+			QRegularExpression::anchoredPattern(QStringLiteral("([0-9]{1,5})x([0-9]{1,5})")));
+		const QRegularExpressionMatch match = sizeRx.match(text);
+		/* The box keeps what the fingers wrote - the next keystroke may finish the size - and the stored
+		 * pair is untouched: a half-typed size must never become a half-set reservation, which is the one
+		 * thing this row exists to make impossible. */
+		if (!match.hasMatch()) {
+			QString probe = text;
+			int vpos = 0;
+			const bool unfinished = combo->lineEdit()->validator() &&
+						combo->lineEdit()->validator()->validate(probe, vpos) ==
+							QValidator::Intermediate;
+			if (!apply && unfinished) {
+				restateNote(QString());
+				return;
+			}
+			restateNote(QTStr("Basic.Settings.Output.Encoder.Headroom.BadSize"));
+			return;
+		}
+		const uint32_t w = match.captured(1).toUInt();
+		const uint32_t h = match.captured(2).toUInt();
+		if (w > headroom_ceiling || h > headroom_ceiling) {
+			restateNote(QTStr("Basic.Settings.Output.Encoder.Headroom.TooBig").arg(headroom_ceiling));
+			return;
+		}
+		/* One half at zero reserves nothing, which IS the head entry - readHeadroom says so and the plugin
+		 * treats a zero pair as "not specified" (nvenc.c) - so it is a state, not a mistake to warn about. */
+		if (w == 0 || h == 0) {
+			commit(0, 0);
+			restateNote(QString());
+			return;
+		}
+		if (apply) {
+			commit(w, h);
+		}
+		restateNote(QString());
+	};
+	/* What the field shows, in the two states it can be in. The head entry carries the number OBS derives -
+	 * with a mark beside it, because a figure the app chose has to look different from a size the person chose
+	 * or the row would be a field that lies about who wrote it - and every other entry carries the size it
+	 * names, in the field's own digits while the list keeps its words. That split is the ask of 2026-12-13: the
+	 * sentence belongs to the list, the number belongs to the field. */
+	auto showDerived = [field, mark, box, floorSize]() {
+		const QSize floor = floorSize();
+		if (floor.isEmpty()) {
+			/* Nothing is compositing to measure: then, and only then, the entry's own words are the
+			 * honest thing to show - a 0x0 would read as a size somebody typed. */
+			field->setText(QTStr("Basic.Settings.Output.Encoder.Headroom.Auto"));
+		} else {
+			field->setText(QStringLiteral("%1x%2")
+					       .arg(static_cast<int>(floor.width()))
+					       .arg(static_cast<int>(floor.height())));
+		}
+		mark->setMarkShown(true);
+		field->setCursorPosition(0); /* the size reads from its left edge, where the number begins */
+		box->setProperty("propHeadroomTyped", false);
+	};
+	auto showChosen = [field, mark, box](const QSize &size) {
+		field->setText(QStringLiteral("%1x%2").arg(size.width()).arg(size.height()));
+		mark->setMarkShown(false);
+		field->deselect();
+		box->setProperty("propHeadroomTyped", false);
+	};
+	/* A pick: the list chose, so the digits are the list's again, and the keyboard moves into the field with
+	 * the whole size selected - "if you click a resolution you are in the field and can edit it" (the ask of
+	 * 2026-12-13). FromMouse separates the gestures: an Enter on typed text activates with NO item (-1), which
+	 * is a value and not a pick, and must not be answered by overwriting what the fingers just wrote. The
+	 * programmatic path (the probe, the arrow keys) restates without taking the keyboard. */
+	auto restated = [combo, field, mark, box, showDerived, showChosen](int index, bool fromMouse) {
+		if (index < 0)
+			return;
+		box->setProperty("propHeadroomTyped", false);
+		if (index == 0) {
+			showDerived();
+		} else {
+			const QSize pick = combo->itemData(index).toSize();
+			if (!pick.isEmpty())
+				showChosen(pick);
+			else
+				mark->setMarkShown(false);
+		}
+		if (fromMouse) {
+			field->setFocus();
+			field->selectAll();
+		}
+	};
+
+	/* The restatement the OWNING surface calls when one of the two fields this number derives from moves - the
+	 * definition's own resolution or the size its resolution override names. Nothing else re-reads the floor
+	 * after the build, which is the defect of 2026-12-19: the card's shape row staged 3840x2160, its sentence
+	 * and its picker line followed, and this row went on printing 2560x1440 (AGENTS 9.1 - a state derived from
+	 * an editable value is restated on every change of the fields it derives from, never where the widget is
+	 * created; the handle and its callers are in OBSBasicSettings.hpp).
+	 *
+	 * Two states, two honest answers. While the entry holds OBS's own figure, the digits are re-derived from
+	 * the staged definition. When the person has picked or typed a size, their digits stay - re-writing them
+	 * would turn a choice into a claim the row made - and only the two sentences re-measure: a reservation
+	 * below the track's new picture is no reservation at all, and AGENTS 9.14 says that out loud rather than
+	 * letting the row go on promising the size the track used to run. */
+	auto restateFromModel = [combo, box, showDerived, restateNote]() {
+		if (combo->currentIndex() == 0 && !box->property("propHeadroomTyped").toBool())
+			showDerived();
+		restateNote(QString());
+	};
+
+	/* Five signal homes, one behaviour, because the value arrives from five directions and only three of them
+	 * are Qt's user gestures: activated() is the mouse on the list and the Enter key in the box (the line
+	 * edit's returnPressed emits it), the field's own editingFinished() is the keyboard leaving a typed size -
+	 * QComboBox has no such signal of its own, which is why the commit is homed on the widget that has it - the
+	 * click-outside commit AGENTS 9.14 asks a typed field to answer to - and currentIndexChanged() is the
+	 * path a programmatic pick takes, which the probe drives and the arrow keys travel. The two that come from
+	 * the keyboard are told apart by textEdited() versus editTextChanged(): Qt emits the first only when a
+	 * person types, which is the one fact this row's state machine runs on. Neither writes - a size typed one
+	 * character at a time would otherwise land 1920x1 and 1920x10 before the fingers reached the last digit -
+	 * they only mark whose digits these are and keep the row's sentence honest. commit's compare is what makes
+	 * hearing one value five times cost nothing. */
+	QObject::connect(field, &QLineEdit::textEdited, box, [commitText, box](const QString &text) {
+		box->setProperty("propHeadroomTyped", true);
+		commitText(text, false);
+	});
+	QObject::connect(combo, &QComboBox::editTextChanged, box, [commitText, field]() {
+		if (!field->text().trimmed().isEmpty())
+			commitText(field->text(), false);
+	});
+	QObject::connect(combo, QOverload<int>::of(&QComboBox::activated), box,
+			 [restated, commitText, field](int index) {
+				 restated(index, true);
+				 commitText(field->text());
+			 });
+	QObject::connect(field, &QLineEdit::editingFinished, box, [commitText, field]() { commitText(field->text()); });
+	QObject::connect(combo, QOverload<int>::of(&QComboBox::currentIndexChanged), box,
+			 [restated, commitText, field](int index) {
+				 restated(index, false);
+				 commitText(field->text());
+			 });
+
+	/* The row's own layout, inside the form's spanning row: the label and the box share one line and the
+	 * sentence the row owes the reader sits under them. The form - not this code - owns the placement and the
+	 * lifetime, so a refresh that rebuilds the container rebuilds the row with it (AGENTS 9.18: the box-in-a-box
+	 * that has already been tried here was a scroll area bolted under the form by a consumer). */
+	grid->addWidget(label, 0, 0);
+	grid->addWidget(combo, 0, 1);
+	grid->addWidget(mark, 0, 2); /* beside the field, never inside the string the person edits */
+	grid->setColumnStretch(1, 1);
+	grid->addWidget(note, 1, 0, 1, 3);
+
+	/* Construction is not a transition (AGENTS 9.19): the index was set above with the signals blocked, so
+	 * neither activated() nor currentIndexChanged() ran, and nothing has yet put a number into the field - the
+	 * derived one for the head entry, the named one for a rendition, and the plain pair for a value the file carried
+	 * in that no entry lists (whose marked words belong to the list, not to the field the person edits).
+	 * Written by hand, from the state the stored pair puts the row in. */
+	box->setProperty("propHeadroomTyped", false);
+	if (selectedIndex == 0) {
+		showDerived();
+	} else {
+		const QSize pick = combo->itemData(static_cast<int>(selectedIndex)).toSize();
+		if (!pick.isEmpty())
+			showChosen(pick);
+	}
+	restateNote(QString());
+
+	/* Hand the row to the surface that owns the fields its number derives from - the handle's contract and the
+	 * report that put it here are in OBSBasicSettings.hpp. Written on every build of the row, because the form
+	 * rebuilds this widget on each layout pass: the handle must describe the row that is on screen, never the
+	 * one that stood here before a refresh or a codec change (AGENTS 8 rule 3). */
+	if (handle) {
+		handle->row = box;
+		handle->restate = restateFromModel;
+	}
+
+	return box;
+}
+
+} // namespace
+
+void OBSBasicSettings::InstallEncoderHeadroomRow(const char *encoder, OBSPropertiesView *view,
+						 const QString &objectName, std::function<QSize()> trackFloor,
+						 const std::shared_ptr<EncoderHeadroomRowHandle> &headroomRow)
+{
+	if (!view || !EncoderPool::encoderReservesHeadroom(encoder)) {
+		/* A codec that reserves no buffers gets no row, so its owner must be left with nothing to call:
+		 * a handle still naming the row of the codec this form held before a codec change would restate a
+		 * widget that no longer exists (AGENTS 8 rule 3). */
+		if (headroomRow)
+			headroomRow->Clear();
+		return;
+	}
+
+	/* The row belongs to the form, not to the column under it. It retires the codec's two typed numbers, so
+	 * it reads as the field it replaces only where those numbers stood - and NVENC registers `rate_control` as
+	 * the first property of its form, which makes the list the first thing under the colour trio rather than a
+	 * note trailing the encode settings (the report of 2026-12-12: "put Maximum encode buffers on top of rate
+	 * control").
+	 *
+	 * The placement is asked for, not performed: OBSPropertiesView sets the row into its own QFormLayout on
+	 * every layout pass, because RefreshProperties() destroys the container the rows live in - a widget this
+	 * function inserted itself would be deleted by the next refresh, and a row that survives only until
+	 * something else on the page changes is a row that was never there. That also retires the re-pick guard
+	 * this function used to carry: the advanced panes rebuild their form when the codec changes, the row is
+	 * rebuilt with it, and one encoder cannot end up with two lists editing one pair (AGENTS 9.11).
+	 *
+	 * Called between the view's construction and its queued first build (every consumer here does), so this
+	 * costs no extra rebuild and emits no second Changed for a page nobody edited (AGENTS 9.12). */
+	view->SetConsumerRowAbove("rate_control", [view, objectName, trackFloor = std::move(trackFloor), headroomRow] {
+		return BuildEncoderHeadroomRow(view, objectName, trackFloor, headroomRow);
+	});
 }
 
 void OBSBasicSettings::LoadAdvOutputStreamingEncoderProperties()
@@ -2008,6 +2479,12 @@ void OBSBasicSettings::LoadAdvOutputStreamingEncoderProperties()
 	streamEncoderProps = CreateEncoderPropertyView(type, "streamEncoder.json");
 	streamEncoderProps->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
 	ui->advOutEncoderLayout->addWidget(streamEncoderProps);
+
+	/* The profile's own encoder gets the same treatment as a definition's form: NVENC's two typed
+	 * resize-headroom numbers are gone from its form (removed on the shared property fetch) and one
+	 * resolution list owns the pair here, writing into this view's settings - which is the object the
+	 * page saves to streamEncoder.json on Apply (AGENTS 9.11: the control changed, the value did not). */
+	InstallEncoderHeadroomRow(type, streamEncoderProps, QStringLiteral("advStreamHeadroom"));
 
 	connect(streamEncoderProps, &OBSPropertiesView::Changed, this, &OBSBasicSettings::UpdateStreamDelayEstimate);
 	connect(streamEncoderProps, &OBSPropertiesView::Changed, this, &OBSBasicSettings::AdvReplayBufferChanged);
@@ -2029,14 +2506,19 @@ void OBSBasicSettings::LoadAdvOutputStreamingEncoderProperties()
 	UpdateStreamDelayEstimate();
 }
 
+/* The retired container names moved to the card that now owns the container field:
+ * OBSBasicSettings_Recordings.cpp:RetiredRecFormatName(), which the card's combo uses to show a profile's
+ * mp4/mov/fMP4/fMOV in the words this page used to write them. */
+
 void OBSBasicSettings::LoadAdvOutputRecordingSettings()
 {
 	const char *type = config_get_string(main->Config(), "AdvOut", "RecType");
-	const char *format = config_get_string(main->Config(), "AdvOut", "RecFormat2");
-	const char *path = config_get_string(main->Config(), "AdvOut", "RecFilePath");
-	bool noSpace = config_get_bool(main->Config(), "AdvOut", "RecFileNameWithoutSpace");
-	const char *rescaleRes = config_get_string(main->Config(), "AdvOut", "RecRescaleRes");
-	int rescaleFilter = config_get_int(main->Config(), "AdvOut", "RecRescaleFilter");
+	/* RecFormat2, RecFilePath and RecFileNameWithoutSpace are no longer read here. The container, the
+	 * folder and the file-name spacing are fields of the profile recorder's card now (B25): they load
+	 * through StreamingDestinations::loadRecordingSections into the staged RecordingCardModel and reach
+	 * the profile only on Apply, from its save path. Filling a widget on this tab beside that would have
+	 * made two editors of one key - and an Apply that answered whichever the user last touched
+	 * (AGENTS 9.1). */
 	const char *muxCustom = config_get_string(main->Config(), "AdvOut", "RecMuxerCustom");
 	int tracks = config_get_int(main->Config(), "AdvOut", "RecTracks");
 	int flvTrack = config_get_int(main->Config(), "AdvOut", "FLVTrack");
@@ -2047,16 +2529,12 @@ void OBSBasicSettings::LoadAdvOutputRecordingSettings()
 
 	int typeIndex = (astrcmpi(type, "FFmpeg") == 0) ? 1 : 0;
 	ui->advOutRecType->setCurrentIndex(typeIndex);
-	ui->advOutRecPath->setText(path);
-	ui->advOutNoSpace->setChecked(noSpace);
-	ui->advOutRecRescale->setCurrentText(rescaleRes);
-	int idx = ui->advOutRecRescaleFilter->findData(rescaleFilter);
-	if (idx != -1)
-		ui->advOutRecRescaleFilter->setCurrentIndex(idx);
 	ui->advOutMuxCustom->setText(muxCustom);
 
-	idx = ui->advOutRecFormat->findData(format);
-	ui->advOutRecFormat->setCurrentIndex(idx);
+	/* The container's load-and-generate-retired-entry block is gone with the combo it filled. The card
+	 * carries that protection now: BuildRecordingCard() adds a profile's unoffered container to its own
+	 * combo in the page's retired words and logs it, so a profile that records into mp4 still reads mp4
+	 * instead of an empty field the next Apply would write back as a choice nobody made. */
 
 	ui->advOutRecTrack1->setChecked(tracks & (1 << 0));
 	ui->advOutRecTrack2->setChecked(tracks & (1 << 1));
@@ -2065,6 +2543,7 @@ void OBSBasicSettings::LoadAdvOutputRecordingSettings()
 	ui->advOutRecTrack5->setChecked(tracks & (1 << 4));
 	ui->advOutRecTrack6->setChecked(tracks & (1 << 5));
 
+	int idx = 0;
 	if (astrcmpi(splitFileType, "Size") == 0)
 		idx = 1;
 	else if (astrcmpi(splitFileType, "Manual") == 0)
@@ -2112,6 +2591,9 @@ void OBSBasicSettings::LoadAdvOutputRecordingEncoderProperties()
 		recordEncoderProps = CreateEncoderPropertyView(type, "recordEncoder.json");
 		recordEncoderProps->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
 		ui->advOutRecEncoderProps->layout()->addWidget(recordEncoderProps);
+		/* The recorder's encoder, same rule and same row as the streamer's: one list for the pair
+		 * of keys, into the settings object this page saves to recordEncoder.json. */
+		InstallEncoderHeadroomRow(type, recordEncoderProps, QStringLiteral("advRecordHeadroom"));
 		connect(recordEncoderProps, &OBSPropertiesView::Changed, this,
 			&OBSBasicSettings::AdvReplayBufferChanged);
 	}
@@ -2260,10 +2742,12 @@ void OBSBasicSettings::LoadAdvOutputAudioSettings()
 	ui->advOutTrack6Name->setText(name6);
 
 	{
-		QToolButton *track_modes[] = {ui->advOutTrack1BitrateMode, ui->advOutTrack2BitrateMode, ui->advOutTrack3BitrateMode,
-		                              ui->advOutTrack4BitrateMode, ui->advOutTrack5BitrateMode, ui->advOutTrack6BitrateMode};
-		QSpinBox *track_qualities[] = {ui->advOutTrack1Quality, ui->advOutTrack2Quality, ui->advOutTrack3Quality,
-		                               ui->advOutTrack4Quality, ui->advOutTrack5Quality, ui->advOutTrack6Quality};
+		QToolButton *track_modes[] = {ui->advOutTrack1BitrateMode, ui->advOutTrack2BitrateMode,
+					      ui->advOutTrack3BitrateMode, ui->advOutTrack4BitrateMode,
+					      ui->advOutTrack5BitrateMode, ui->advOutTrack6BitrateMode};
+		QSpinBox *track_qualities[] = {ui->advOutTrack1Quality, ui->advOutTrack2Quality,
+					       ui->advOutTrack3Quality, ui->advOutTrack4Quality,
+					       ui->advOutTrack5Quality, ui->advOutTrack6Quality};
 		for (size_t i = 0; i < 6; i++) {
 			std::string mode_key = "Track";
 			mode_key += std::to_string(i + 1);
@@ -2272,7 +2756,8 @@ void OBSBasicSettings::LoadAdvOutputAudioSettings()
 			quality_key += std::to_string(i + 1);
 			quality_key += "QualityTarget";
 
-			bool vbr_mode = strcmp(config_get_string(main->Config(), "AdvOut", mode_key.c_str()), "VBR") == 0;
+			bool vbr_mode = strcmp(config_get_string(main->Config(), "AdvOut", mode_key.c_str()), "VBR") ==
+					0;
 			int aquality = (int)config_get_int(main->Config(), "AdvOut", quality_key.c_str());
 			if (aquality < 0)
 				aquality = 0;
@@ -2292,15 +2777,32 @@ void OBSBasicSettings::LoadOutputSettings()
 	loading = true;
 
 	ResetEncoders();
+	/* The "Twitch VOD Track" row belongs to this page (it is inserted into advOutTopLayout above) and
+	 * follows the session's service, so it is built here: the Stream page that used to build it is
+	 * gone, and the row is the only surface for [AdvOut] VodTrackEnabled/VodTrackIndex (AGENTS 9.11). */
+	UpdateVodTrackSetting();
 
-	const char *mode = config_get_string(main->Config(), "Output", "Mode");
-
-	int modeIdx = astrcmpi(mode, "Advanced") == 0 ? 1 : 0;
-	ui->outputMode->setCurrentIndex(modeIdx);
-
-	LoadSimpleOutputSettings();
 	LoadAdvOutputStreamingSettings();
 	LoadAdvOutputStreamingEncoderProperties();
+
+	// The profile's own stream encoder has no editing surface of its own any more. It is read from
+	// [AdvOut] Encoder + streamEncoder.json as the encoder a connection falls back to when it names no
+	// definition of its own (and as the recorder's "same as stream"), and every card that used to run on
+	// it gained a definition of its own on load (StreamingDestinations::migrateSharedCardsToOwnDefs) -
+	// so the definitions pane edits the encodes, and these legacy widgets stay hidden rather than being a
+	// second surface for what the cards now own. The pair is still written, from the first enabled card's
+	// video definition, so a downgrade to stock OBS streams what this fork streams. Audio encoder,
+	// rescale, FPS, audio track and VOD track are likewise per-destination now (pool defs + U4).
+	ui->advOutAEncLabel->setVisible(false);
+	ui->advOutAEncoder->setVisible(false);
+	ui->advOutEncLabel->setVisible(false);
+	ui->advOutEncoder->setVisible(false);
+	ui->advOutUseRescale->setVisible(false);
+	ui->advOutRescaleFilter->setVisible(false);
+	ui->advOutRescale->setVisible(false);
+	ui->advOutStreamFps->setVisible(false);
+	ui->advOutEncoderProps->setVisible(false);
+	ui->advOutTopContainer->setVisible(false);
 
 	const char *type = config_get_string(main->Config(), "AdvOut", "AudioEncoder");
 	if (!SetComboByValue(ui->advOutAEncoder, type))
@@ -2315,25 +2817,15 @@ void OBSBasicSettings::LoadOutputSettings()
 	LoadAdvOutputAudioSettings();
 
 	if (obs_video_active()) {
-		ui->outputMode->setEnabled(false);
-		ui->outputModeLabel->setEnabled(false);
-		ui->simpleOutStrEncoderLabel->setEnabled(false);
-		ui->simpleOutStrEncoder->setEnabled(false);
-		ui->simpleOutStrAEncoderLabel->setEnabled(false);
-		ui->simpleOutStrAEncoder->setEnabled(false);
-		ui->simpleRecordingGroupBox->setEnabled(false);
-		ui->simpleReplayBuf->setEnabled(false);
 		// Disable individual streaming output widgets, but keep Rescale (resolution/filter) and FPS
 		// enabled so they can be changed live while streaming (see the live-apply handlers above).
 		ui->advStreamTrackWidget->setEnabled(false);
 		ui->advOutAEncoder->setEnabled(false);
 		ui->advOutEncoder->setEnabled(false);
 		// Disable recording output widgets individually, but keep Rescale (resolution/filter) and FPS
-		// enabled so they can be changed live while recording.
-		ui->advOutRecPath->setEnabled(false);
-		ui->advOutRecPathBrowse->setEnabled(false);
-		ui->advOutNoSpace->setEnabled(false);
-		ui->advOutRecFormat->setEnabled(false);
+		// enabled so they can be changed live while recording. The folder, its Browse button, the
+		// file-name spacing and the container are no longer widgets on this tab: they are the profile
+		// recorder's card fields (B25), and that card is not part of `ui`.
 		ui->advOutRecEncoder->setEnabled(false);
 		ui->advOutRecAEncoder->setEnabled(false);
 		ui->advRecTrackWidget->setEnabled(false);
@@ -2457,7 +2949,7 @@ void OBSBasicSettings::LoadAudioSources()
 {
 	if (ui->audioSourceLayout->rowCount() > 0) {
 		QLayoutItem *forDeletion = ui->audioSourceLayout->takeAt(0);
-		forDeletion->widget()->deleteLater();
+		RemoveWidgetForDeletion(forDeletion->widget());
 		delete forDeletion;
 	}
 	auto layout = new QFormLayout();
@@ -2645,8 +3137,8 @@ void OBSBasicSettings::LoadAdvancedSettings()
 	const char *filename = config_get_string(main->Config(), "Output", "FilenameFormatting");
 	bool overwriteIfExists = config_get_bool(main->Config(), "Output", "OverwriteIfExists");
 	const char *bindIP = config_get_string(main->Config(), "Output", "BindIP");
-	const char *rbPrefix = config_get_string(main->Config(), "SimpleOutput", "RecRBPrefix");
-	const char *rbSuffix = config_get_string(main->Config(), "SimpleOutput", "RecRBSuffix");
+	const char *rbPrefix = config_get_string(main->Config(), "AdvOut", "RecRBPrefix");
+	const char *rbSuffix = config_get_string(main->Config(), "AdvOut", "RecRBSuffix");
 	bool replayBuf = config_get_bool(main->Config(), "AdvOut", "RecRB");
 	int rbTime = config_get_int(main->Config(), "AdvOut", "RecRBTime");
 	int rbSize = config_get_int(main->Config(), "AdvOut", "RecRBSize");
@@ -2667,8 +3159,8 @@ void OBSBasicSettings::LoadAdvancedSettings()
 
 	ui->filenameFormatting->setText(filename);
 	ui->overwriteIfExists->setChecked(overwriteIfExists);
-	ui->simpleRBPrefix->setText(rbPrefix);
-	ui->simpleRBSuffix->setText(rbSuffix);
+	ui->advRBPrefix->setText(rbPrefix);
+	ui->advRBSuffix->setText(rbSuffix);
 
 	ui->advReplayBuf->setChecked(replayBuf);
 	ui->advRBSecMax->setValue(rbTime);
@@ -2809,7 +3301,7 @@ void OBSBasicSettings::LoadHotkeySettings(obs_hotkey_id ignoreKey)
 	hotkeys.clear();
 	if (ui->hotkeyFormLayout->rowCount() > 0) {
 		QLayoutItem *forDeletion = ui->hotkeyFormLayout->takeAt(0);
-		forDeletion->widget()->deleteLater();
+		RemoveWidgetForDeletion(forDeletion->widget());
 		delete forDeletion;
 	}
 	ui->hotkeyFilterSearch->blockSignals(true);
@@ -3021,8 +3513,6 @@ void OBSBasicSettings::LoadSettings(bool changedOnly)
 {
 	if (!changedOnly || generalChanged)
 		LoadGeneralSettings();
-	if (!changedOnly || stream1Changed)
-		LoadStream1Settings();
 	if (!changedOnly || outputsChanged)
 		LoadOutputSettings();
 	if (!changedOnly || audioChanged)
@@ -3304,8 +3794,8 @@ void OBSBasicSettings::SaveAdvancedSettings()
 		config_set_bool(App()->GetUserConfig(), "General", "ConfirmOnExit", ui->confirmOnExit->isChecked());
 
 	SaveEdit(ui->filenameFormatting, "Output", "FilenameFormatting");
-	SaveEdit(ui->simpleRBPrefix, "SimpleOutput", "RecRBPrefix");
-	SaveEdit(ui->simpleRBSuffix, "SimpleOutput", "RecRBSuffix");
+	SaveEdit(ui->advRBPrefix, "AdvOut", "RecRBPrefix");
+	SaveEdit(ui->advRBSuffix, "AdvOut", "RecRBSuffix");
 	SaveCheckBox(ui->overwriteIfExists, "Output", "OverwriteIfExists");
 	SaveCheckBox(ui->streamDelayEnable, "Output", "DelayEnable");
 	SaveSpinBox(ui->streamDelaySec, "Output", "DelaySec");
@@ -3329,14 +3819,6 @@ void OBSBasicSettings::SaveAdvancedSettings()
 			     QT_TO_UTF8(ui->monitoringDevice->currentText()), QT_TO_UTF8(newDevice));
 		}
 	}
-}
-
-static inline const char *OutputModeFromIdx(int idx)
-{
-	if (idx == 1)
-		return "Advanced";
-	else
-		return "Simple";
 }
 
 static inline const char *RecTypeFromIdx(int idx)
@@ -3433,74 +3915,15 @@ void OBSBasicSettings::SaveEncoder(QComboBox *combo, const char *section, const 
 
 void OBSBasicSettings::SaveOutputSettings()
 {
-	config_set_string(main->Config(), "Output", "Mode", OutputModeFromIdx(ui->outputMode->currentIndex()));
-
-	QString encoder = ui->simpleOutStrEncoder->currentData().toString();
-	const char *presetType;
-
-	if (encoder == SIMPLE_ENCODER_QSV)
-		presetType = "QSVPreset";
-	else if (encoder == SIMPLE_ENCODER_QSV_AV1)
-		presetType = "QSVPreset";
-	else if (encoder == SIMPLE_ENCODER_NVENC)
-		presetType = "NVENCPreset2";
-	else if (encoder == SIMPLE_ENCODER_NVENC_AV1)
-		presetType = "NVENCPreset2";
-#ifdef ENABLE_HEVC
-	else if (encoder == SIMPLE_ENCODER_AMD_HEVC)
-		presetType = "AMDPreset";
-	else if (encoder == SIMPLE_ENCODER_NVENC_HEVC)
-		presetType = "NVENCPreset2";
-#endif
-	else if (encoder == SIMPLE_ENCODER_AMD)
-		presetType = "AMDPreset";
-	else if (encoder == SIMPLE_ENCODER_AMD_AV1)
-		presetType = "AMDAV1Preset";
-	else if (encoder == SIMPLE_ENCODER_APPLE_H264
-#ifdef ENABLE_HEVC
-		 || encoder == SIMPLE_ENCODER_APPLE_HEVC
-#endif
-	)
-		/* The Apple encoders don't have presets like the other encoders
-         do. This only exists to make sure that the x264 preset doesn't
-         get overwritten with empty data. */
-		presetType = "ApplePreset";
-	else
-		presetType = "Preset";
-
-	SaveSpinBox(ui->simpleOutputVBitrate, "SimpleOutput", "VBitrate");
-	SaveComboData(ui->simpleOutStrEncoder, "SimpleOutput", "StreamEncoder");
-	SaveComboData(ui->simpleOutStrAEncoder, "SimpleOutput", "StreamAudioEncoder");
-	SaveCombo(ui->simpleOutputABitrate, "SimpleOutput", "ABitrate");
-	{
-		bool vbr_mode = ui->simpleOutputABitrateMode->isChecked() &&
-				ui->simpleOutStrAEncoder->currentData().toString() == "aac" &&
-				EncoderAvailable("CoreAudio_AAC");
-		config_set_string(main->Config(), "SimpleOutput", "ABitrateMode", vbr_mode ? "VBR" : "CBR");
-		config_set_int(main->Config(), "SimpleOutput", "AQualityTarget", ui->simpleOutputAQuality->value());
-	}
-	SaveEdit(ui->simpleOutputPath, "SimpleOutput", "FilePath");
-	SaveCheckBox(ui->simpleNoSpace, "SimpleOutput", "FileNameWithoutSpace");
-	SaveComboData(ui->simpleOutRecFormat, "SimpleOutput", "RecFormat2");
-	SaveCheckBox(ui->simpleOutAdvanced, "SimpleOutput", "UseAdvanced");
-	SaveComboData(ui->simpleOutPreset, "SimpleOutput", presetType);
-	SaveEdit(ui->simpleOutCustom, "SimpleOutput", "x264Settings");
-	SaveComboData(ui->simpleOutRecQuality, "SimpleOutput", "RecQuality");
-	SaveComboData(ui->simpleOutRecEncoder, "SimpleOutput", "RecEncoder");
-	SaveComboData(ui->simpleOutRecAEncoder, "SimpleOutput", "RecAudioEncoder");
-	SaveEdit(ui->simpleOutMuxCustom, "SimpleOutput", "MuxerCustom");
-	SaveGroupBox(ui->simpleReplayBuf, "SimpleOutput", "RecRB");
-	SaveSpinBox(ui->simpleRBSecMax, "SimpleOutput", "RecRBTime");
-	SaveSpinBox(ui->simpleRBMegsMax, "SimpleOutput", "RecRBSize");
-	config_set_int(main->Config(), "SimpleOutput", "RecTracks", SimpleOutGetSelectedAudioTracks());
-
 	curAdvStreamEncoder = GetComboData(ui->advOutEncoder);
 
 	SaveComboData(ui->advOutEncoder, "AdvOut", "Encoder");
 	SaveComboData(ui->advOutAEncoder, "AdvOut", "AudioEncoder");
-	SaveCombo(ui->advOutRescale, "AdvOut", "RescaleRes");
-	SaveComboData(ui->advOutRescaleFilter, "AdvOut", "RescaleFilter");
-	config_set_uint(main->Config(), "AdvOut", "StreamFpsDivisor", ui->advOutStreamFps->currentData().toInt());
+	/* The retired rescale family is not written any more: SaveCombo(ui->advOutRescale, "RescaleRes"),
+	 * SaveComboData(ui->advOutRescaleFilter, "RescaleFilter") and the StreamFpsDivisor line each wrote a
+	 * [AdvOut] key from a combo the page hides (the probe measures all nine widgets HIDDEN), which is how
+	 * a profile ended up carrying "1920x1080" from a Video-page value the user had long since changed -
+	 * and the encoders honoured it. EncoderShapeSource in EncoderPool.hpp. */
 	SaveTrackIndex(main->Config(), "AdvOut", "TrackIndex", ui->advOutTrack1, ui->advOutTrack2, ui->advOutTrack3,
 		       ui->advOutTrack4, ui->advOutTrack5, ui->advOutTrack6);
 	config_set_int(main->Config(), "AdvOut", "StreamMultiTrackAudioMixes", AdvOutGetStreamingSelectedAudioTracks());
@@ -3508,14 +3931,19 @@ void OBSBasicSettings::SaveOutputSettings()
 
 	curAdvRecordEncoder = GetComboData(ui->advOutRecEncoder);
 
-	SaveEdit(ui->advOutRecPath, "AdvOut", "RecFilePath");
-	SaveCheckBox(ui->advOutNoSpace, "AdvOut", "RecFileNameWithoutSpace");
-	SaveComboData(ui->advOutRecFormat, "AdvOut", "RecFormat2");
-	SaveComboData(ui->advOutRecEncoder, "AdvOut", "RecEncoder");
-	SaveComboData(ui->advOutRecAEncoder, "AdvOut", "RecAudioEncoder");
-	SaveCombo(ui->advOutRecRescale, "AdvOut", "RecRescaleRes");
-	SaveComboData(ui->advOutRecRescaleFilter, "AdvOut", "RecRescaleFilter");
-	config_set_uint(main->Config(), "AdvOut", "RecFpsDivisor", ui->advOutRecFps->currentData().toInt());
+	/* The container, the folder and the file-name spacing are written by the profile recorder's card
+	 * in OBSBasicSettings_Recordings.cpp (its save block stages the same three [AdvOut] keys from the
+	 * staged model). Saving them here too would leave the tab holding a copy of a value the card owns.
+	 *
+	 * The two encoder combos are not saved any more, for the same reason seen from the other side: the box
+	 * that held them is hidden (OBSBasicSettings_Recordings.cpp hides advOutRecTopContainer), so this was a
+	 * writer nobody could see the effect of - and it wrote the one key that decides what the recorder
+	 * encodes with. A profile carried obs_x265 there for two months with no row on any page naming it
+	 * (AGENTS 9.11). The recorder's encoder is a pool definition now, the card owns it, and
+	 * StreamingDestinations::migrateProfileRecorderToOwnDef consumes the legacy key into one; both keys stay
+	 * readable for a profile that still names them by hand, and nothing in this build writes them. */
+	/* RecRescaleRes / RecRescaleFilter / RecFpsDivisor are not written either - the same invisible writer
+	 * over the hidden advOutRec* combos, and the same retirement (EncoderShapeSource). */
 	SaveEdit(ui->advOutMuxCustom, "AdvOut", "RecMuxerCustom");
 	SaveCheckBox(ui->advOutSplitFile, "AdvOut", "RecSplitFile");
 	config_set_string(main->Config(), "AdvOut", "RecSplitFileType",
@@ -3559,12 +3987,14 @@ void OBSBasicSettings::SaveOutputSettings()
 	SaveCombo(ui->advOutTrack6Bitrate, "AdvOut", "Track6Bitrate");
 	{
 		bool adv_aac_available = (ui->advOutAEncoder->currentData().toString() == "CoreAudio_AAC" ||
-		                          ui->advOutRecAEncoder->currentData().toString() == "CoreAudio_AAC") &&
-		                         EncoderAvailable("CoreAudio_AAC");
-		QToolButton *track_modes[] = {ui->advOutTrack1BitrateMode, ui->advOutTrack2BitrateMode, ui->advOutTrack3BitrateMode,
-		                              ui->advOutTrack4BitrateMode, ui->advOutTrack5BitrateMode, ui->advOutTrack6BitrateMode};
-		QSpinBox *track_qualities[] = {ui->advOutTrack1Quality, ui->advOutTrack2Quality, ui->advOutTrack3Quality,
-		                               ui->advOutTrack4Quality, ui->advOutTrack5Quality, ui->advOutTrack6Quality};
+					  ui->advOutRecAEncoder->currentData().toString() == "CoreAudio_AAC") &&
+					 EncoderAvailable("CoreAudio_AAC");
+		QToolButton *track_modes[] = {ui->advOutTrack1BitrateMode, ui->advOutTrack2BitrateMode,
+					      ui->advOutTrack3BitrateMode, ui->advOutTrack4BitrateMode,
+					      ui->advOutTrack5BitrateMode, ui->advOutTrack6BitrateMode};
+		QSpinBox *track_qualities[] = {ui->advOutTrack1Quality, ui->advOutTrack2Quality,
+					       ui->advOutTrack3Quality, ui->advOutTrack4Quality,
+					       ui->advOutTrack5Quality, ui->advOutTrack6Quality};
 		for (size_t i = 0; i < 6; i++) {
 			std::string mode_key = "Track";
 			mode_key += std::to_string(i + 1);
@@ -3586,7 +4016,6 @@ void OBSBasicSettings::SaveOutputSettings()
 	SaveEdit(ui->advOutTrack6Name, "AdvOut", "Track6Name");
 
 	if (vodTrackCheckbox) {
-		SaveCheckBox(simpleVodTrack, "SimpleOutput", "VodTrackEnabled");
 		SaveCheckBox(vodTrackCheckbox, "AdvOut", "VodTrackEnabled");
 		SaveTrackIndex(main->Config(), "AdvOut", "VodTrackIndex", vodTrack[0], vodTrack[1], vodTrack[2],
 			       vodTrack[3], vodTrack[4], vodTrack[5]);
@@ -3598,7 +4027,9 @@ void OBSBasicSettings::SaveOutputSettings()
 
 	WriteJsonData(streamEncoderProps, "streamEncoder.json");
 	WriteJsonData(recordEncoderProps, "recordEncoder.json");
-	main->ResetOutputs();
+	/* B25: the Recordings page's writers and the handler reset are NOT here: they moved to SaveSettings(),
+	 * after SaveDestinationsSettings() has written encoders.json. The reference files name definitions by id
+	 * and the handler reads both files off the profile directory, so the pool has to be on disk first. */
 }
 
 void OBSBasicSettings::SaveAudioSettings()
@@ -3756,8 +4187,6 @@ void OBSBasicSettings::SaveSettings()
 {
 	if (generalChanged)
 		SaveGeneralSettings();
-	if (stream1Changed)
-		SaveStream1Settings();
 	if (outputsChanged)
 		SaveOutputSettings();
 	if (audioChanged)
@@ -3772,8 +4201,34 @@ void OBSBasicSettings::SaveSettings()
 		SaveAdvancedSettings();
 	if (appearanceChanged)
 		SaveAppearanceSettings();
-	if (videoChanged || advancedChanged)
-		main->ResetVideo();
+	if (destinationsChanged)
+		SaveDestinationsSettings();
+	/* The recording cards' two files and the handler that reads them, last - after the destinations page
+	 * has written encoders.json. A recording reference names definitions **by id**, and AdvancedOutput's
+	 * constructor loads the pool and the reference file straight off the profile directory, so the pool has
+	 * to be on disk before the file that points into it. They used to sit at the tail of
+	 * SaveOutputSettings(), which runs twelve lines above: a definition a recording card had just staged
+	 * (CreateTrackAudioDef, into destinationEdits) was named by the reference file while encoders.json did
+	 * not have it yet, and the handler refused - by exception, from a Qt slot, which is how the app died
+	 * mid-Settings on 2026-12-05 with the profile left unbootable behind it. One pair, one write order. */
+	if (outputsChanged) {
+		SaveRecordingSections();
+		SaveRecordingEncoderRefs();
+		main->ResetOutputs();
+	}
+	if (videoChanged || advancedChanged) {
+		if (main->ResetVideo() == OBS_VIDEO_CURRENTLY_ACTIVE) {
+			/* The values are in the profile and the canvas is not. Say it on the page the user is
+			 * standing on, with the string this tab already owns - a change that quietly did not
+			 * happen is the shape that reads as "the setting is decorative" (AGENTS 9.14). */
+			ui->videoMsg->setText(QTStr("Basic.Settings.Video.CurrentlyActive"));
+		}
+		/* The canvas the destination cards read their ceilings from has moved - or it has not, and the
+		 * line above says so. Restate the cards in place, never rebuild them: a rebuild tears down the
+		 * very fields this pass exists to restate and collapses the sections the user is working in
+		 * (AGENTS 9.12), and it would not say anything the card's own restatement does not. */
+		RestateDestinationCanvasCeilings();
+	}
 
 	config_save_safe(main->Config(), "tmp", nullptr);
 	config_save_safe(App()->GetUserConfig(), "tmp", nullptr);
@@ -3783,8 +4238,6 @@ void OBSBasicSettings::SaveSettings()
 		std::string changed;
 		if (generalChanged)
 			AddChangedVal(changed, "general");
-		if (stream1Changed)
-			AddChangedVal(changed, "stream 1");
 		if (outputsChanged)
 			AddChangedVal(changed, "outputs");
 		if (audioChanged)
@@ -3797,6 +4250,8 @@ void OBSBasicSettings::SaveSettings()
 			AddChangedVal(changed, "a11y");
 		if (appearanceChanged)
 			AddChangedVal(changed, "appearance");
+		if (destinationsChanged)
+			AddChangedVal(changed, "destinations");
 		if (advancedChanged)
 			AddChangedVal(changed, "advanced");
 
@@ -3843,34 +4298,27 @@ bool OBSBasicSettings::QueryChanges()
 
 bool OBSBasicSettings::QueryAllowedToClose()
 {
-	bool simple = (ui->outputMode->currentIndex() == 0);
-
 	bool invalidEncoder = false;
 	bool invalidFormat = false;
 	bool invalidTracks = false;
-	if (simple) {
-		if (ui->simpleOutRecEncoder->currentIndex() == -1 || ui->simpleOutStrEncoder->currentIndex() == -1 ||
-		    ui->simpleOutRecAEncoder->currentIndex() == -1 || ui->simpleOutStrAEncoder->currentIndex() == -1)
-			invalidEncoder = true;
+	if (ui->advOutRecEncoder->currentIndex() == -1 || ui->advOutEncoder->currentIndex() == -1 ||
+	    ui->advOutRecAEncoder->currentIndex() == -1 || ui->advOutAEncoder->currentIndex() == -1)
+		invalidEncoder = true;
 
-		if (ui->simpleOutRecFormat->currentIndex() == -1)
-			invalidFormat = true;
+	/* The container is a field of the profile recorder's card now (B25), so this is where the page asks
+	 * the staged model instead of a combo it no longer carries: an empty container is the state the empty
+	 * combo used to report, and saving it would hand the profile a recording with no file type to write.
+	 * A card the page never built is not a missing choice - the profile's own value answers then. */
+	const RecordingCardModel *primaryCard = FindRecordingCard("1");
+	QString format = primaryCard ? primaryCard->format
+				     : QString::fromUtf8(config_get_string(main->Config(), "AdvOut", "RecFormat2"));
+	if (primaryCard && primaryCard->format.isEmpty())
+		invalidFormat = true;
 
-		QString qual = ui->simpleOutRecQuality->currentData().toString();
-		QString format = ui->simpleOutRecFormat->currentData().toString();
-		if (SimpleOutGetSelectedAudioTracks() == 0 && qual != "Stream" && format != "flv")
-			invalidTracks = true;
-	} else {
-		if (ui->advOutRecEncoder->currentIndex() == -1 || ui->advOutEncoder->currentIndex() == -1 ||
-		    ui->advOutRecAEncoder->currentIndex() == -1 || ui->advOutAEncoder->currentIndex() == -1)
-			invalidEncoder = true;
-
-		QString format = ui->advOutRecFormat->currentData().toString();
-		if (AdvOutGetSelectedAudioTracks() == 0 && format != "flv")
-			invalidTracks = true;
-		if (AdvOutGetStreamingSelectedAudioTracks() == 0)
-			invalidTracks = true;
-	}
+	if (AdvOutGetSelectedAudioTracks() == 0 && format != "flv")
+		invalidTracks = true;
+	if (AdvOutGetStreamingSelectedAudioTracks() == 0)
+		invalidTracks = true;
 
 	if (invalidEncoder) {
 		OBSMessageBox::warning(this, QTStr("CodecCompat.CodecMissingOnExit.Title"),
@@ -3883,6 +4331,15 @@ bool OBSBasicSettings::QueryAllowedToClose()
 	} else if (invalidTracks) {
 		OBSMessageBox::warning(this, QTStr("OutputWarnings.NoTracksSelectedOnExit.Title"),
 				       QTStr("OutputWarnings.NoTracksSelectedOnExit.Text"));
+		return false;
+	}
+
+	/* A destination whose endpoint the Output page cannot make sense of: half-typed, or the same stream key
+	 * another destination already uploads with. Saving that would lose the edit or hand the profile a
+	 * connection the ingest turns down, so the save is refused with the destination named. */
+	if (const QString destinationProblem = DestinationServiceProblems(); !destinationProblem.isEmpty()) {
+		OBSMessageBox::warning(this, QTStr("Basic.Settings.Stream.Destinations.Service.Error.Title"),
+				       destinationProblem);
 		return false;
 	}
 
@@ -3940,13 +4397,20 @@ void OBSBasicSettings::on_listWidget_itemSelectionChanged()
 void OBSBasicSettings::UpdateYouTubeAppDockSettings()
 {
 #if defined(BROWSER_AVAILABLE) && defined(YOUTUBE_ENABLED)
+	/* The dock belongs to the main window and follows the service this app is connected with, not a
+	 * settings page: OBSBasic creates it at startup and on a profile switch, and this is the pass that
+	 * refreshes it when Settings is applied. The Stream page's service combo is gone, so the session's
+	 * service answers "is this YouTube" now - a retired page retires no main-window feature (AGENTS
+	 * 9.11). The stream1Changed flag died with that page, so the dock is asked to update fully. */
 	if (cef_js_avail) {
-		std::string service = ui->service->currentText().toStdString();
+		obs_service_t *service_obj = main->GetService();
+		const char *service_name = service_obj ? obs_service_get_name(service_obj) : nullptr;
+		std::string service = service_name ? service_name : "";
 		if (IsYouTubeService(service)) {
 			if (!main->GetYouTubeAppDock()) {
 				main->NewYouTubeAppDock();
 			}
-			main->GetYouTubeAppDock()->SettingsUpdated(!IsYouTubeService(service) || stream1Changed);
+			main->GetYouTubeAppDock()->SettingsUpdated(true);
 		} else {
 			if (main->GetYouTubeAppDock()) {
 				main->GetYouTubeAppDock()->AccountDisconnected();
@@ -3981,28 +4445,16 @@ void OBSBasicSettings::on_buttonBox_clicked(QAbstractButton *button)
 	}
 }
 
-void OBSBasicSettings::on_simpleOutputBrowse_clicked()
-{
-	QString dir =
-		SelectDirectory(this, QTStr("Basic.Settings.Output.SelectDirectory"), ui->simpleOutputPath->text());
-	if (dir.isEmpty())
-		return;
-
-	ui->simpleOutputPath->setText(dir);
-}
-
-void OBSBasicSettings::on_advOutRecPathBrowse_clicked()
-{
-	QString dir = SelectDirectory(this, QTStr("Basic.Settings.Output.SelectDirectory"), ui->advOutRecPath->text());
-	if (dir.isEmpty())
-		return;
-
-	ui->advOutRecPath->setText(dir);
-}
-
+/* The folder of the profile's recorder is chosen on its card (recFolder_1, with its own Browse button)
+ * since B25 retired this slot; only the ffmpeg recorder's path, which still lives on this tab, has a
+ * browse slot left. */
 void OBSBasicSettings::on_advOutFFPathBrowse_clicked()
 {
-	QString dir = SelectDirectory(this, QTStr("Basic.Settings.Output.SelectDirectory"), ui->advOutRecPath->text());
+	/* Seeded from the field it writes. It used to open at ui->advOutRecPath - the standard
+	 * recorder's folder, a widget this page no longer carries - so the dialog started wherever that
+	 * stale value pointed and not beside the file the ffmpeg recorder is about to write. */
+	QString dir =
+		SelectDirectory(this, QTStr("Basic.Settings.Output.SelectDirectory"), ui->advOutFFRecPath->text());
 	if (dir.isEmpty())
 		return;
 
@@ -4020,10 +4472,15 @@ void OBSBasicSettings::on_advOutEncoder_currentIndexChanged()
 							       loadSettings ? "streamEncoder.json" : nullptr, true);
 		streamEncoderProps->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
 		ui->advOutEncoderLayout->addWidget(streamEncoderProps);
+		/* Re-picking the codec replaces the form, and the row goes with it: it is a row of that form
+		 * now, placed and rebuilt by the view, so one encoder cannot end up with two headroom
+		 * controls editing one pair (AGENTS 9.11). */
+		InstallEncoderHeadroomRow(QT_TO_UTF8(encoder), streamEncoderProps, QStringLiteral("advStreamHeadroom"));
 	}
 
-	ui->advOutUseRescale->setVisible(true);
-	ui->advOutRescale->setVisible(true);
+	/* The legacy rescale controls stay hidden whatever the encoder is: they were re-shown here on every
+	 * encoder pick, which resurrected a pair of widgets the page retired (OBSBasicSettings_Recordings.cpp
+	 * hides the block, and the probe measures all nine HIDDEN). */
 }
 
 void OBSBasicSettings::on_advOutRecEncoder_currentIndexChanged(int idx)
@@ -4033,12 +4490,16 @@ void OBSBasicSettings::on_advOutRecEncoder_currentIndexChanged(int idx)
 		recordEncoderProps = nullptr;
 	}
 
-	if (idx <= 0) {
-		ui->advOutRecUseRescale->setVisible(false);
-		ui->advOutRecRescaleContainer->setVisible(false);
-		ui->advOutRecEncoderProps->setVisible(false);
+	if (idx <= 0)
 		return;
-	}
+
+	/* The three visibility lines that used to sit on either side of this slot are gone with round 148: the
+	 * "Recording Settings" and "Encoder Settings" boxes are retired from the page (see
+	 * SetupRecordingsSection, which is their only visibility owner now), and a slot that re-shows a retired
+	 * box is the §9.19 half of the rule - the state was written twice and the later writer won, which the
+	 * probe caught as an "Encoder Settings" box still on screen. What stays is the property view itself:
+	 * AdvReplayBufferChanged reads its settings for the replay buffer's memory estimate, so the box being
+	 * hidden may not turn the estimate into a guess. */
 
 	QString encoder = GetComboData(ui->advOutRecEncoder);
 	bool loadSettings = encoder == curAdvRecordEncoder;
@@ -4048,13 +4509,11 @@ void OBSBasicSettings::on_advOutRecEncoder_currentIndexChanged(int idx)
 							       loadSettings ? "recordEncoder.json" : nullptr, true);
 		recordEncoderProps->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
 		ui->advOutRecEncoderProps->layout()->addWidget(recordEncoderProps);
+		/* Same, for the recording encoder picked from the combo. */
+		InstallEncoderHeadroomRow(QT_TO_UTF8(encoder), recordEncoderProps, QStringLiteral("advRecordHeadroom"));
 		connect(recordEncoderProps, &OBSPropertiesView::Changed, this,
 			&OBSBasicSettings::AdvReplayBufferChanged);
 	}
-
-	ui->advOutRecUseRescale->setVisible(true);
-	ui->advOutRecRescaleContainer->setVisible(true);
-	ui->advOutRecEncoderProps->setVisible(true);
 }
 
 void OBSBasicSettings::on_advOutFFIgnoreCompat_stateChanged(int)
@@ -4163,12 +4622,6 @@ bool OBSBasicSettings::AskIfCanCloseSettings()
 	if (!Changed() || QueryChanges())
 		canCloseSettings = true;
 
-	if (forceAuthReload) {
-		main->auth->Save();
-		main->auth->Load();
-		forceAuthReload = false;
-	}
-
 	if (forceUpdateCheck) {
 		main->CheckForUpdates(false);
 		forceUpdateCheck = false;
@@ -4223,15 +4676,6 @@ void OBSBasicSettings::GeneralChanged()
 {
 	if (!loading) {
 		generalChanged = true;
-		sender()->setProperty("changed", QVariant(true));
-		EnableApplyButton(true);
-	}
-}
-
-void OBSBasicSettings::Stream1Changed()
-{
-	if (!loading) {
-		stream1Changed = true;
 		sender()->setProperty("changed", QVariant(true));
 		EnableApplyButton(true);
 	}
@@ -4292,14 +4736,11 @@ void OBSBasicSettings::SpeakerLayoutChanged(int idx)
 	QString speakerLayoutQstr = ui->channelSetup->itemText(idx);
 	std::string speakerLayout = QT_TO_UTF8(speakerLayoutQstr);
 	bool surround = IsSurround(speakerLayout.c_str());
-	bool isOpus = ui->simpleOutStrAEncoder->currentData().toString() == "opus";
 
 	if (surround) {
 		/*
 		 * Display all bitrates
 		 */
-		PopulateSimpleBitrates(ui->simpleOutputABitrate, isOpus);
-
 		string stream_encoder_id = ui->advOutAEncoder->currentData().toString().toStdString();
 		string record_encoder_id = ui->advOutRecAEncoder->currentData().toString().toStdString();
 		PopulateAdvancedBitrates({ui->advOutTrack1Bitrate, ui->advOutTrack2Bitrate, ui->advOutTrack3Bitrate,
@@ -4309,15 +4750,12 @@ void OBSBasicSettings::SpeakerLayoutChanged(int idx)
 								     : record_encoder_id.c_str());
 	} else {
 		/*
-		 * Reset audio bitrate for simple and adv mode, update list of
-		 * bitrates and save setting.
+		 * Reset the audio bitrate, update the list of bitrates and save the setting.
 		 */
-		RestrictResetBitrates({ui->simpleOutputABitrate, ui->advOutTrack1Bitrate, ui->advOutTrack2Bitrate,
-				       ui->advOutTrack3Bitrate, ui->advOutTrack4Bitrate, ui->advOutTrack5Bitrate,
-				       ui->advOutTrack6Bitrate},
+		RestrictResetBitrates({ui->advOutTrack1Bitrate, ui->advOutTrack2Bitrate, ui->advOutTrack3Bitrate,
+				       ui->advOutTrack4Bitrate, ui->advOutTrack5Bitrate, ui->advOutTrack6Bitrate},
 				      320);
 
-		SaveCombo(ui->simpleOutputABitrate, "SimpleOutput", "ABitrate");
 		SaveCombo(ui->advOutTrack1Bitrate, "AdvOut", "Track1Bitrate");
 		SaveCombo(ui->advOutTrack2Bitrate, "AdvOut", "Track2Bitrate");
 		SaveCombo(ui->advOutTrack3Bitrate, "AdvOut", "Track3Bitrate");
@@ -4653,16 +5091,24 @@ static void DisableIncompatibleCodecs(QComboBox *cbox, const QString &format, co
 
 void OBSBasicSettings::AdvOutRecCheckCodecs()
 {
-	QString recFormat = ui->advOutRecFormat->currentData().toString();
-	QString recFormatName = ui->advOutRecFormat->currentText();
+	/* The container lives on the profile recorder's card now (B25), so the compatibility check reads the
+	 * staged value the card writes and the session will run with, rather than a widget on this tab. A
+	 * card the page has not built yet is a container nobody has chosen: the empty string is what the
+	 * empty combo used to answer, and the rest of this function still runs for the encoder pair. */
+	const RecordingCardModel *primaryCard = FindRecordingCard("1");
+	QString recFormat = primaryCard ? primaryCard->format : QString();
+	QComboBox *recFormatBox = findChild<QComboBox *>(QStringLiteral("recFormat_1"));
+	QString recFormatName = recFormatBox ? recFormatBox->currentText() : recFormat;
 
-	/* Set tooltip if available */
-	QString tooltip = QTStr("Basic.Settings.Output.Format.TT." + recFormat.toUtf8());
+	/* Set tooltip if available - on the card's combo, which is the widget that shows the container */
+	if (recFormatBox) {
+		QString tooltip = QTStr("Basic.Settings.Output.Format.TT." + recFormat.toUtf8());
 
-	if (!tooltip.startsWith("Basic.Settings.Output"))
-		ui->advOutRecFormat->setToolTip(tooltip);
-	else
-		ui->advOutRecFormat->setToolTip(nullptr);
+		if (!tooltip.startsWith("Basic.Settings.Output"))
+			recFormatBox->setToolTip(tooltip);
+		else
+			recFormatBox->setToolTip(nullptr);
+	}
 
 	QString streamEncoder = ui->advOutEncoder->currentData().toString();
 	QString streamAudioEncoder = ui->advOutAEncoder->currentData().toString();
@@ -4718,7 +5164,45 @@ void OBSBasicSettings::AdvOutRecCheckWarnings()
 		warningMsg += QTStr("OutputWarnings.CannotPause");
 	}
 
-	QString recFormat = ui->advOutRecFormat->currentData().toString();
+	const RecordingCardModel *primaryCard = FindRecordingCard("1");
+	QString recFormat = primaryCard ? primaryCard->format : QString();
+	QComboBox *recFormatBox = findChild<QComboBox *>(QStringLiteral("recFormat_1"));
+
+	/* More than one video track is the container's decision and the replay buffer's, not the
+	 * recorder's: AdvancedOutput::AttachRecordingVideoTracks writes the extra tracks only into MKV
+	 * or a hybrid MP4/MOV, and only while the replay buffer is off - a buffer that shares the first
+	 * track of a frame-sync view whose other members never start holds nothing, forever. Both
+	 * refusals are said here, on the page the user is standing in, before Apply: a number that is
+	 * silently not honoured teaches a person that the number is decorative (AGENTS 9.14). */
+	const int videoTracks = static_cast<int>(recordingEncoderRefs.video.size());
+	if (videoTracks > 1) {
+		const bool containerCarriesIt = recFormat == "mkv" || recFormat == "hybrid_mp4" ||
+						recFormat == "hybrid_mov";
+		if (!containerCarriesIt) {
+			if (!errorMsg.isEmpty())
+				errorMsg += "\n\n";
+			errorMsg += QTStr("Basic.Settings.Output.Adv.Recording.MultiVideoTracks.Container")
+					    .arg(videoTracks)
+					    .arg(recFormatBox ? recFormatBox->currentText() : recFormat);
+		} else if (config_get_bool(main->Config(), "AdvOut", "RecRB")) {
+			if (!errorMsg.isEmpty())
+				errorMsg += "\n\n";
+			errorMsg += QTStr("Basic.Settings.Output.Adv.Recording.MultiVideoTracks.ReplayBuffer")
+					    .arg(videoTracks);
+		}
+	}
+
+	/* The third way the list goes unrecorded: a recorder set to follow the streaming encoder never
+	 * builds a recording encoder of its own, so it never reads its reference file - a video track the
+	 * page lists and no code path reads is the shape AGENTS 9.14 forbids. Said here rather than
+	 * changed in the engine, because "the same encoder as streaming" is a choice the page offers and a
+	 * person is entitled to make; what it must not be is silent. */
+	if (!recordingEncoderRefs.video.empty() && ui->advOutRecEncoder->currentIndex() == 0) {
+		if (!errorMsg.isEmpty())
+			errorMsg += "\n\n";
+		errorMsg += QTStr("Basic.Settings.Output.Adv.Recording.MultiVideoTracks.StreamEncoder")
+				    .arg(static_cast<int>(recordingEncoderRefs.video.size()));
+	}
 
 	if (recFormat == "flv") {
 		ui->advRecTrackWidget->setCurrentWidget(ui->flvTracks);
@@ -4773,17 +5257,6 @@ static inline QString MakeMemorySizeString(int bitrate, int seconds)
 	return str.arg(QString::number(megabytes));
 }
 
-void OBSBasicSettings::UpdateSimpleOutStreamDelayEstimate()
-{
-	int seconds = ui->streamDelaySec->value();
-	int vBitrate = ui->simpleOutputVBitrate->value();
-	int aBitrate = ui->simpleOutputABitrate->currentText().toInt();
-
-	QString msg = MakeMemorySizeString(vBitrate + aBitrate, seconds);
-
-	ui->streamDelayInfo->setText(msg);
-}
-
 void OBSBasicSettings::UpdateAdvOutStreamDelayEstimate()
 {
 	if (!streamEncoderProps)
@@ -4825,10 +5298,7 @@ void OBSBasicSettings::UpdateAdvOutStreamDelayEstimate()
 
 void OBSBasicSettings::UpdateStreamDelayEstimate()
 {
-	if (ui->outputMode->currentIndex() == 0)
-		UpdateSimpleOutStreamDelayEstimate();
-	else
-		UpdateAdvOutStreamDelayEstimate();
+	UpdateAdvOutStreamDelayEstimate();
 
 	UpdateAutomaticReplayBufferCheckboxes();
 }
@@ -4843,64 +5313,6 @@ bool EncoderAvailable(const char *encoder)
 			return true;
 
 	return false;
-}
-
-void OBSBasicSettings::FillSimpleRecordingValues()
-{
-#define ADD_QUALITY(str) \
-	ui->simpleOutRecQuality->addItem(QTStr("Basic.Settings.Output.Simple.RecordingQuality." str), QString(str));
-#define ENCODER_STR(str) QTStr("Basic.Settings.Output.Simple.Encoder." str)
-
-	ADD_QUALITY("Stream");
-	ADD_QUALITY("Small");
-	ADD_QUALITY("HQ");
-	ADD_QUALITY("Lossless");
-
-	ui->simpleOutRecEncoder->addItem(ENCODER_STR("Software"), QString(SIMPLE_ENCODER_X264));
-	ui->simpleOutRecEncoder->addItem(ENCODER_STR("SoftwareLowCPU"), QString(SIMPLE_ENCODER_X264_LOWCPU));
-	if (EncoderAvailable("obs_qsv11"))
-		ui->simpleOutRecEncoder->addItem(ENCODER_STR("Hardware.QSV.H264"), QString(SIMPLE_ENCODER_QSV));
-	if (EncoderAvailable("obs_qsv11_av1"))
-		ui->simpleOutRecEncoder->addItem(ENCODER_STR("Hardware.QSV.AV1"), QString(SIMPLE_ENCODER_QSV_AV1));
-	if (EncoderAvailable("ffmpeg_nvenc"))
-		ui->simpleOutRecEncoder->addItem(ENCODER_STR("Hardware.NVENC.H264"), QString(SIMPLE_ENCODER_NVENC));
-	if (EncoderAvailable("obs_nvenc_av1_tex"))
-		ui->simpleOutRecEncoder->addItem(ENCODER_STR("Hardware.NVENC.AV1"), QString(SIMPLE_ENCODER_NVENC_AV1));
-#ifdef ENABLE_HEVC
-	if (EncoderAvailable("h265_texture_amf"))
-		ui->simpleOutRecEncoder->addItem(ENCODER_STR("Hardware.AMD.HEVC"), QString(SIMPLE_ENCODER_AMD_HEVC));
-	if (EncoderAvailable("ffmpeg_hevc_nvenc"))
-		ui->simpleOutRecEncoder->addItem(ENCODER_STR("Hardware.NVENC.HEVC"),
-						 QString(SIMPLE_ENCODER_NVENC_HEVC));
-#endif
-	if (EncoderAvailable("h264_texture_amf"))
-		ui->simpleOutRecEncoder->addItem(ENCODER_STR("Hardware.AMD.H264"), QString(SIMPLE_ENCODER_AMD));
-	if (EncoderAvailable("av1_texture_amf"))
-		ui->simpleOutRecEncoder->addItem(ENCODER_STR("Hardware.AMD.AV1"), QString(SIMPLE_ENCODER_AMD_AV1));
-	if (EncoderAvailable("com.apple.videotoolbox.videoencoder.ave.avc")
-#ifndef __aarch64__
-	    && os_get_emulation_status() == true
-#endif
-	)
-		ui->simpleOutRecEncoder->addItem(ENCODER_STR("Hardware.Apple.H264"),
-						 QString(SIMPLE_ENCODER_APPLE_H264));
-#ifdef ENABLE_HEVC
-	if (EncoderAvailable("com.apple.videotoolbox.videoencoder.ave.hevc")
-#ifndef __aarch64__
-	    && os_get_emulation_status() == true
-#endif
-	)
-		ui->simpleOutRecEncoder->addItem(ENCODER_STR("Hardware.Apple.HEVC"),
-						 QString(SIMPLE_ENCODER_APPLE_HEVC));
-#endif
-
-	if (EncoderAvailable("CoreAudio_AAC") || EncoderAvailable("libfdk_aac") || EncoderAvailable("ffmpeg_aac"))
-		ui->simpleOutRecAEncoder->addItem(QTStr("Basic.Settings.Output.Simple.Codec.AAC.Default"), "aac");
-	if (EncoderAvailable("ffmpeg_opus"))
-		ui->simpleOutRecAEncoder->addItem(QTStr("Basic.Settings.Output.Simple.Codec.Opus"), "opus");
-
-#undef ADD_QUALITY
-#undef ENCODER_STR
 }
 
 void OBSBasicSettings::FillAudioMonitoringDevices()
@@ -4920,205 +5332,18 @@ void OBSBasicSettings::FillAudioMonitoringDevices()
 	obs_enum_audio_monitoring_devices(enum_devices, cb);
 }
 
-void OBSBasicSettings::SimpleRecordingQualityChanged()
-{
-	QString qual = ui->simpleOutRecQuality->currentData().toString();
-	bool streamQuality = qual == "Stream";
-	bool losslessQuality = !streamQuality && qual == "Lossless";
-
-	bool showEncoder = !streamQuality && !losslessQuality;
-	ui->simpleOutRecEncoder->setVisible(showEncoder);
-	ui->simpleOutRecEncoderLabel->setVisible(showEncoder);
-	ui->simpleOutRecAEncoder->setVisible(showEncoder);
-	ui->simpleOutRecAEncoderLabel->setVisible(showEncoder);
-	ui->simpleOutRecFormat->setVisible(!losslessQuality);
-	ui->simpleOutRecFormatLabel->setVisible(!losslessQuality);
-
-	UpdateMultitrackVideo();
-	SimpleRecordingEncoderChanged();
-	SimpleReplayBufferChanged();
-}
-
-extern const char *get_simple_output_encoder(const char *encoder);
-
-void OBSBasicSettings::SimpleStreamingEncoderChanged()
-{
-	QString encoder = ui->simpleOutStrEncoder->currentData().toString();
-	QString preset;
-	const char *defaultPreset = nullptr;
-
-	ui->simpleOutAdvanced->setVisible(true);
-	ui->simpleOutPresetLabel->setVisible(true);
-	ui->simpleOutPreset->setVisible(true);
-	ui->simpleOutPreset->clear();
-
-	if (encoder == SIMPLE_ENCODER_QSV || encoder == SIMPLE_ENCODER_QSV_AV1) {
-		ui->simpleOutPreset->addItem("speed", "speed");
-		ui->simpleOutPreset->addItem("balanced", "balanced");
-		ui->simpleOutPreset->addItem("quality", "quality");
-
-		defaultPreset = "balanced";
-		preset = curQSVPreset;
-
-	} else if (encoder == SIMPLE_ENCODER_NVENC || encoder == SIMPLE_ENCODER_NVENC_HEVC ||
-		   encoder == SIMPLE_ENCODER_NVENC_AV1) {
-
-		const char *name = get_simple_output_encoder(QT_TO_UTF8(encoder));
-		const bool isFFmpegEncoder = strncmp(name, "ffmpeg_", 7) == 0;
-		obs_properties_t *props = obs_get_encoder_properties(name);
-
-		obs_property_t *p = obs_properties_get(props, isFFmpegEncoder ? "preset2" : "preset");
-		size_t num = obs_property_list_item_count(p);
-		for (size_t i = 0; i < num; i++) {
-			const char *name = obs_property_list_item_name(p, i);
-			const char *val = obs_property_list_item_string(p, i);
-
-			ui->simpleOutPreset->addItem(QT_UTF8(name), val);
-		}
-
-		obs_properties_destroy(props);
-
-		defaultPreset = "default";
-		preset = curNVENCPreset;
-
-	} else if (encoder == SIMPLE_ENCODER_AMD || encoder == SIMPLE_ENCODER_AMD_HEVC) {
-		ui->simpleOutPreset->addItem("Speed", "speed");
-		ui->simpleOutPreset->addItem("Balanced", "balanced");
-		ui->simpleOutPreset->addItem("Quality", "quality");
-
-		defaultPreset = "balanced";
-		preset = curAMDPreset;
-	} else if (encoder == SIMPLE_ENCODER_APPLE_H264
-#ifdef ENABLE_HEVC
-		   || encoder == SIMPLE_ENCODER_APPLE_HEVC
-#endif
-	) {
-		ui->simpleOutAdvanced->setChecked(false);
-		ui->simpleOutAdvanced->setVisible(false);
-		ui->simpleOutPreset->setVisible(false);
-		ui->simpleOutPresetLabel->setVisible(false);
-
-	} else if (encoder == SIMPLE_ENCODER_AMD_AV1) {
-		ui->simpleOutPreset->addItem("Speed", "speed");
-		ui->simpleOutPreset->addItem("Balanced", "balanced");
-		ui->simpleOutPreset->addItem("Quality", "quality");
-		ui->simpleOutPreset->addItem("High Quality", "highQuality");
-
-		defaultPreset = "balanced";
-		preset = curAMDAV1Preset;
-	} else {
-
-#define PRESET_STR(val) QString(Str("Basic.Settings.Output.EncoderPreset." val)).arg(val)
-		ui->simpleOutPreset->addItem(PRESET_STR("ultrafast"), "ultrafast");
-		ui->simpleOutPreset->addItem("superfast", "superfast");
-		ui->simpleOutPreset->addItem(PRESET_STR("veryfast"), "veryfast");
-		ui->simpleOutPreset->addItem("faster", "faster");
-		ui->simpleOutPreset->addItem(PRESET_STR("fast"), "fast");
-#undef PRESET_STR
-
-		/* Users might have previously selected a preset which is no
-		 * longer available in simple mode. Make sure we don't mess
-		 * with their setups without them knowing. */
-		if (ui->simpleOutPreset->findData(curPreset) == -1) {
-			ui->simpleOutPreset->addItem(curPreset, curPreset);
-			QStandardItemModel *model = qobject_cast<QStandardItemModel *>(ui->simpleOutPreset->model());
-			QStandardItem *item = model->item(model->rowCount() - 1);
-			item->setEnabled(false);
-		}
-
-		defaultPreset = "veryfast";
-		preset = curPreset;
-	}
-
-	int idx = ui->simpleOutPreset->findData(QVariant(preset));
-	if (idx == -1)
-		idx = ui->simpleOutPreset->findData(QVariant(defaultPreset));
-
-	ui->simpleOutPreset->setCurrentIndex(idx);
-}
-
 #define ESTIMATE_STR "Basic.Settings.Output.ReplayBuffer.Estimate"
 #define ESTIMATE_TOO_LARGE_STR "Basic.Settings.Output.ReplayBuffer.EstimateTooLarge"
 #define ESTIMATE_UNKNOWN_STR "Basic.Settings.Output.ReplayBuffer.EstimateUnknown"
 
 void OBSBasicSettings::UpdateAutomaticReplayBufferCheckboxes()
 {
-	bool state = false;
-	switch (ui->outputMode->currentIndex()) {
-	case 0: {
-		const bool lossless = ui->simpleOutRecQuality->currentData().toString() == "Lossless";
-		state = ui->simpleReplayBuf->isChecked();
-		ui->simpleReplayBuf->setEnabled(!obs_frontend_replay_buffer_active() && !lossless);
-		break;
-	}
-	case 1: {
-		state = ui->advReplayBuf->isChecked();
-		bool customFFmpeg = ui->advOutRecType->currentIndex() == 1;
-		ui->advReplayBuf->setEnabled(!obs_frontend_replay_buffer_active() && !customFFmpeg);
-		ui->advReplayBufCustomFFmpeg->setVisible(customFFmpeg);
-		break;
-	}
-	}
+	bool state = ui->advReplayBuf->isChecked();
+	bool customFFmpeg = ui->advOutRecType->currentIndex() == 1;
+	ui->advReplayBuf->setEnabled(!obs_frontend_replay_buffer_active() && !customFFmpeg);
+	ui->advReplayBufCustomFFmpeg->setVisible(customFFmpeg);
 	ui->replayWhileStreaming->setEnabled(state);
 	ui->keepReplayStreamStops->setEnabled(state && ui->replayWhileStreaming->isChecked());
-}
-
-void OBSBasicSettings::SimpleReplayBufferChanged()
-{
-	QString qual = ui->simpleOutRecQuality->currentData().toString();
-	bool streamQuality = qual == "Stream";
-	int abitrate = 0;
-
-	ui->simpleRBMegsMax->setVisible(!streamQuality);
-	ui->simpleRBMegsMaxLabel->setVisible(!streamQuality);
-
-	if (ui->simpleOutRecFormat->currentText().compare("flv") == 0 || streamQuality) {
-		abitrate = ui->simpleOutputABitrate->currentText().toInt();
-	} else {
-		int delta = ui->simpleOutputABitrate->currentText().toInt();
-		if (ui->simpleOutRecTrack1->isChecked())
-			abitrate += delta;
-		if (ui->simpleOutRecTrack2->isChecked())
-			abitrate += delta;
-		if (ui->simpleOutRecTrack3->isChecked())
-			abitrate += delta;
-		if (ui->simpleOutRecTrack4->isChecked())
-			abitrate += delta;
-		if (ui->simpleOutRecTrack5->isChecked())
-			abitrate += delta;
-		if (ui->simpleOutRecTrack6->isChecked())
-			abitrate += delta;
-	}
-
-	int vbitrate = ui->simpleOutputVBitrate->value();
-	int seconds = ui->simpleRBSecMax->value();
-
-	// Set maximum to 75% of installed memory
-	uint64_t memTotal = os_get_sys_total_size();
-	int64_t memMaxMB = memTotal ? memTotal * 3 / 4 / 1024 / 1024 : 8192;
-
-	int64_t memMB = int64_t(seconds) * int64_t(vbitrate + abitrate) * 1000 / 8 / 1024 / 1024;
-	if (memMB < 1)
-		memMB = 1;
-
-	ui->simpleRBEstimate->setObjectName("");
-	if (streamQuality) {
-		if (memMB <= memMaxMB) {
-			ui->simpleRBEstimate->setText(QTStr(ESTIMATE_STR).arg(QString::number(int(memMB))));
-		} else {
-			ui->simpleRBEstimate->setText(
-				QTStr(ESTIMATE_TOO_LARGE_STR)
-					.arg(QString::number(int(memMB)), QString::number(int(memMaxMB))));
-			ui->simpleRBEstimate->setProperty("class", "text-warning");
-		}
-	} else {
-		ui->simpleRBEstimate->setText(QTStr(ESTIMATE_UNKNOWN_STR));
-		ui->simpleRBMegsMax->setMaximum(memMaxMB);
-	}
-
-	ui->simpleRBEstimate->style()->polish(ui->simpleRBEstimate);
-
-	UpdateAutomaticReplayBufferCheckboxes();
 }
 
 #define TEXT_USE_STREAM_ENC QTStr("Basic.Settings.Output.Adv.Recording.UseStreamEncoder")
@@ -5218,197 +5443,6 @@ void OBSBasicSettings::AdvReplayBufferChanged()
 	UpdateAutomaticReplayBufferCheckboxes();
 }
 
-#define SIMPLE_OUTPUT_WARNING(str) QTStr("Basic.Settings.Output.Simple.Warn." str)
-
-static void DisableIncompatibleSimpleCodecs(QComboBox *cbox, const QString &format)
-{
-	/* Unlike in advanced mode the available simple mode encoders are
-	 * hardcoded, so this check is also a simpler, hardcoded one. */
-	QString encoder = cbox->currentData().toString();
-
-	bool currentCompatible = true;
-	for (int idx = 0; idx < cbox->count(); idx++) {
-		QString encName = cbox->itemData(idx).toString();
-		QString codec;
-
-		/* Simple mode does not expose audio encoder variants directly,
-		 * so we have to simply set the codec to the internal name. */
-		if (encName == "opus" || encName == "aac") {
-			codec = encName;
-		} else {
-			const char *encoder_id = get_simple_output_encoder(QT_TO_UTF8(encName));
-			codec = obs_get_encoder_codec(encoder_id);
-		}
-
-		QStandardItemModel *model = dynamic_cast<QStandardItemModel *>(cbox->model());
-		QStandardItem *item = model->item(idx);
-
-		if (ContainerSupportsCodec(format.toStdString(), codec.toStdString())) {
-			item->setFlags(Qt::ItemIsSelectable | Qt::ItemIsEnabled);
-		} else {
-			if (encoder == encName)
-				currentCompatible = false;
-
-			item->setFlags(Qt::NoItemFlags);
-		}
-	}
-
-	if (!currentCompatible)
-		cbox->setCurrentIndex(-1);
-}
-
-static void DisableIncompatibleSimpleContainer(QComboBox *cbox, const QString &currentFormat, const QString &vEncoder,
-					       const QString &aEncoder)
-{
-	/* Similar to above, but works in reverse to disable incompatible formats
-	 * based on the encoder selection. */
-	string vCodec = obs_get_encoder_codec(get_simple_output_encoder(QT_TO_UTF8(vEncoder)));
-	string aCodec = aEncoder.toStdString();
-
-	bool currentCompatible = true;
-	for (int idx = 0; idx < cbox->count(); idx++) {
-		QString format = cbox->itemData(idx).toString();
-		string formatStr = format.toStdString();
-
-		QStandardItemModel *model = dynamic_cast<QStandardItemModel *>(cbox->model());
-		QStandardItem *item = model->item(idx);
-
-		if (ContainerSupportsCodec(formatStr, vCodec) && ContainerSupportsCodec(formatStr, aCodec)) {
-			item->setFlags(Qt::ItemIsSelectable | Qt::ItemIsEnabled);
-		} else {
-			if (format == currentFormat)
-				currentCompatible = false;
-
-			item->setFlags(Qt::NoItemFlags);
-		}
-	}
-
-	if (!currentCompatible)
-		cbox->setCurrentIndex(-1);
-}
-
-void OBSBasicSettings::SimpleRecordingEncoderChanged()
-{
-	QString qual = ui->simpleOutRecQuality->currentData().toString();
-	QString warning;
-	bool enforceBitrate = !ui->ignoreRecommended->isChecked();
-	OBSService service = GetStream1Service();
-
-	delete simpleOutRecWarning;
-
-	if (enforceBitrate && service) {
-		OBSDataAutoRelease videoSettings = obs_data_create();
-		OBSDataAutoRelease audioSettings = obs_data_create();
-		int oldVBitrate = ui->simpleOutputVBitrate->value();
-		int oldABitrate = ui->simpleOutputABitrate->currentText().toInt();
-		obs_data_set_int(videoSettings, "bitrate", oldVBitrate);
-		obs_data_set_int(audioSettings, "bitrate", oldABitrate);
-
-		obs_service_apply_encoder_settings(service, videoSettings, audioSettings);
-
-		int newVBitrate = obs_data_get_int(videoSettings, "bitrate");
-		int newABitrate = obs_data_get_int(audioSettings, "bitrate");
-
-		if (newVBitrate < oldVBitrate)
-			warning = SIMPLE_OUTPUT_WARNING("VideoBitrate").arg(newVBitrate);
-		if (newABitrate < oldABitrate) {
-			if (!warning.isEmpty())
-				warning += "\n\n";
-			warning += SIMPLE_OUTPUT_WARNING("AudioBitrate").arg(newABitrate);
-		}
-	}
-
-	QString format = ui->simpleOutRecFormat->currentData().toString();
-	/* Set tooltip if available */
-	QString tooltip = QTStr("Basic.Settings.Output.Format.TT." + format.toUtf8());
-
-	if (!tooltip.startsWith("Basic.Settings.Output"))
-		ui->simpleOutRecFormat->setToolTip(tooltip);
-	else
-		ui->simpleOutRecFormat->setToolTip(nullptr);
-
-	if (qual == "Lossless") {
-		if (!warning.isEmpty())
-			warning += "\n\n";
-		warning += SIMPLE_OUTPUT_WARNING("Lossless");
-		warning += "\n\n";
-		warning += SIMPLE_OUTPUT_WARNING("Encoder");
-
-	} else if (qual != "Stream") {
-		QString enc = ui->simpleOutRecEncoder->currentData().toString();
-		QString streamEnc = ui->simpleOutStrEncoder->currentData().toString();
-		bool x264RecEnc = (enc == SIMPLE_ENCODER_X264 || enc == SIMPLE_ENCODER_X264_LOWCPU);
-
-		if (streamEnc == SIMPLE_ENCODER_X264 && x264RecEnc) {
-			if (!warning.isEmpty())
-				warning += "\n\n";
-			warning += SIMPLE_OUTPUT_WARNING("Encoder");
-		}
-
-		/* Prevent function being called recursively if changes happen. */
-		ui->simpleOutRecEncoder->blockSignals(true);
-		ui->simpleOutRecAEncoder->blockSignals(true);
-		DisableIncompatibleSimpleCodecs(ui->simpleOutRecEncoder, format);
-		DisableIncompatibleSimpleCodecs(ui->simpleOutRecAEncoder, format);
-		ui->simpleOutRecAEncoder->blockSignals(false);
-		ui->simpleOutRecEncoder->blockSignals(false);
-
-		if (ui->simpleOutRecEncoder->currentIndex() == -1 || ui->simpleOutRecAEncoder->currentIndex() == -1) {
-			if (!warning.isEmpty())
-				warning += "\n\n";
-			warning += QTStr("OutputWarnings.CodecIncompatible");
-		}
-	} else {
-		/* When using stream encoders do the reverse; Disable containers that are incompatible. */
-		QString streamEnc = ui->simpleOutStrEncoder->currentData().toString();
-		QString streamAEnc = ui->simpleOutStrAEncoder->currentData().toString();
-
-		ui->simpleOutRecFormat->blockSignals(true);
-		DisableIncompatibleSimpleContainer(ui->simpleOutRecFormat, format, streamEnc, streamAEnc);
-		ui->simpleOutRecFormat->blockSignals(false);
-
-		if (ui->simpleOutRecFormat->currentIndex() == -1) {
-			if (!warning.isEmpty())
-				warning += "\n\n";
-			warning += SIMPLE_OUTPUT_WARNING("IncompatibleContainer");
-		}
-
-		if (!warning.isEmpty())
-			warning += "\n\n";
-		warning += SIMPLE_OUTPUT_WARNING("CannotPause");
-	}
-
-	if (qual != "Lossless" && (format == "mp4" || format == "mov")) {
-		if (!warning.isEmpty())
-			warning += "\n\n";
-		warning += QTStr("OutputWarnings.MP4Recording");
-		ui->autoRemux->setText(QTStr("Basic.Settings.Advanced.AutoRemux").arg("mp4") + " " +
-				       QTStr("Basic.Settings.Advanced.AutoRemux.MP4"));
-	} else {
-		ui->autoRemux->setText(QTStr("Basic.Settings.Advanced.AutoRemux").arg("mp4"));
-	}
-
-	if (qual == "Stream") {
-		ui->simpleRecTrackWidget->setCurrentWidget(ui->simpleFlvTracks);
-	} else if (qual == "Lossless") {
-		ui->simpleRecTrackWidget->setCurrentWidget(ui->simpleRecTracks);
-	} else {
-		if (format == "flv") {
-			ui->simpleRecTrackWidget->setCurrentWidget(ui->simpleFlvTracks);
-		} else {
-			ui->simpleRecTrackWidget->setCurrentWidget(ui->simpleRecTracks);
-		}
-	}
-
-	if (warning.isEmpty())
-		return;
-
-	simpleOutRecWarning = new QLabel(warning, this);
-	simpleOutRecWarning->setProperty("class", "text-warning");
-	simpleOutRecWarning->setWordWrap(true);
-	ui->simpleOutInfoLayout->addWidget(simpleOutRecWarning);
-}
-
 void OBSBasicSettings::SurroundWarning(int idx)
 {
 	if (idx == lastChannelSetupIdx || idx == -1)
@@ -5488,36 +5522,6 @@ void OBSBasicSettings::LowLatencyBufferingChanged(bool checked)
 	QMetaObject::invokeMethod(this, "AudioChangedRestart");
 }
 
-void OBSBasicSettings::SimpleRecordingQualityLosslessWarning(int idx)
-{
-	if (idx == lastSimpleRecQualityIdx || idx == -1)
-		return;
-
-	QString qual = ui->simpleOutRecQuality->itemData(idx).toString();
-
-	if (loading) {
-		lastSimpleRecQualityIdx = idx;
-		return;
-	}
-
-	if (qual == "Lossless") {
-		QMessageBox::StandardButton button;
-
-		QString warningString =
-			SIMPLE_OUTPUT_WARNING("Lossless") + QString("\n\n") + SIMPLE_OUTPUT_WARNING("Lossless.Msg");
-
-		button = OBSMessageBox::question(this, SIMPLE_OUTPUT_WARNING("Lossless.Title"), warningString);
-
-		if (button == QMessageBox::No) {
-			QMetaObject::invokeMethod(ui->simpleOutRecQuality, "setCurrentIndex", Qt::QueuedConnection,
-						  Q_ARG(int, lastSimpleRecQualityIdx));
-			return;
-		}
-	}
-
-	lastSimpleRecQualityIdx = idx;
-}
-
 void OBSBasicSettings::on_disableOSXVSync_clicked()
 {
 #ifdef __APPLE__
@@ -5536,11 +5540,6 @@ QIcon OBSBasicSettings::GetGeneralIcon() const
 QIcon OBSBasicSettings::GetAppearanceIcon() const
 {
 	return appearanceIcon;
-}
-
-QIcon OBSBasicSettings::GetStreamIcon() const
-{
-	return streamIcon;
 }
 
 QIcon OBSBasicSettings::GetOutputIcon() const
@@ -5581,11 +5580,6 @@ void OBSBasicSettings::SetGeneralIcon(const QIcon &icon)
 void OBSBasicSettings::SetAppearanceIcon(const QIcon &icon)
 {
 	ui->listWidget->item(Pages::APPEARANCE)->setIcon(icon);
-}
-
-void OBSBasicSettings::SetStreamIcon(const QIcon &icon)
-{
-	ui->listWidget->item(Pages::STREAM)->setIcon(icon);
 }
 
 void OBSBasicSettings::SetOutputIcon(const QIcon &icon)
@@ -5634,17 +5628,6 @@ int OBSBasicSettings::CurrentFLVTrack()
 		return 6;
 
 	return 0;
-}
-
-int OBSBasicSettings::SimpleOutGetSelectedAudioTracks()
-{
-	int tracks = (ui->simpleOutRecTrack1->isChecked() ? (1 << 0) : 0) |
-		     (ui->simpleOutRecTrack2->isChecked() ? (1 << 1) : 0) |
-		     (ui->simpleOutRecTrack3->isChecked() ? (1 << 2) : 0) |
-		     (ui->simpleOutRecTrack4->isChecked() ? (1 << 3) : 0) |
-		     (ui->simpleOutRecTrack5->isChecked() ? (1 << 4) : 0) |
-		     (ui->simpleOutRecTrack6->isChecked() ? (1 << 5) : 0);
-	return tracks;
 }
 
 int OBSBasicSettings::AdvOutGetSelectedAudioTracks()
@@ -5696,9 +5679,49 @@ void OBSBasicSettings::RecreateOutputResolutionWidget()
 	ui->outputResolution->lineEdit()->setValidator(ui->baseResolution->lineEdit()->validator());
 }
 
+/* The two lists a connection's socket options are chosen from, read from the RTMP plugin's own property
+ * definition: the family hint is the plugin's three entries ("IPv4", "IPv6", "IPv4+IPv6", of which only the two
+ * four-character spellings hint at anything), and the adapter list is "default" followed by whatever
+ * netif_get_addrs() found in this moment. Both surfaces that edit these five values - the Advanced page and every
+ * destination card - ask here, because a card that listed the host's interfaces on its own would drift from the
+ * page the first time an adapter came or went (AGENTS 9.14). The plugin's names are already translated, so they
+ * go in as they come. */
+void FillRtmpNetworkChoiceLists(QComboBox *ipFamily, QComboBox *bindToIP)
+{
+	obs_properties_t *ppts = obs_get_output_properties("rtmp_output");
+	if (!ppts)
+		return;
+
+	if (ipFamily) {
+		if (obs_property_t *p = obs_properties_get(ppts, "ip_family")) {
+			const size_t count = obs_property_list_item_count(p);
+			for (size_t i = 0; i < count; i++)
+				ipFamily->addItem(QT_UTF8(obs_property_list_item_name(p, i)),
+						  obs_property_list_item_string(p, i));
+		}
+	}
+
+	if (bindToIP) {
+		if (obs_property_t *p = obs_properties_get(ppts, "bind_ip")) {
+			const size_t count = obs_property_list_item_count(p);
+			for (size_t i = 0; i < count; i++)
+				bindToIP->addItem(QT_UTF8(obs_property_list_item_name(p, i)),
+						  obs_property_list_item_string(p, i));
+		}
+	}
+
+	obs_properties_destroy(ppts);
+}
+
 void OBSBasicSettings::UpdateAdvNetworkGroup()
 {
-	bool enabled = protocol.contains("RTMP");
+	/* The Advanced page's RTMP-only network options follow the endpoint this app connects with. They used
+	 * to follow the Stream page's service combo, whose protocol was re-read from the form fields as the
+	 * user typed; the page is gone, so the session's service answers - the card's endpoint is what the
+	 * engine will connect to (AGENTS 9.1). obs_service_get_protocol() names it in upper case ("RTMP"). */
+	obs_service_t *service_obj = main->GetService();
+	const char *service_protocol = service_obj ? obs_service_get_protocol(service_obj) : nullptr;
+	bool enabled = service_protocol && (QString::fromUtf8(service_protocol).contains("RTMP", Qt::CaseInsensitive));
 
 	ui->advNetworkDisabled->setVisible(!enabled);
 
@@ -5717,104 +5740,28 @@ extern bool MultitrackVideoDeveloperModeEnabled();
 
 void OBSBasicSettings::UpdateMultitrackVideo()
 {
-	// Technically, it should currently be safe to toggle multitrackVideo
-	// while not streaming (recording should be irrelevant), but practically
-	// output settings aren't currently being tracked with that degree of
-	// flexibility, so just disable everything while outputs are active.
-	auto toggle_available = !main->Active();
-
-	// FIXME: protocol is not updated properly for WHIP; what do?
-	auto available = protocol.startsWith("RTMP");
-
-	if (available && !IsCustomService()) {
-		OBSDataAutoRelease settings = obs_data_create();
-		obs_data_set_string(settings, "service", QT_TO_UTF8(ui->service->currentText()));
-		OBSServiceAutoRelease temp_service =
-			obs_service_create_private("rtmp_common", "auto config query service", settings);
-		settings = obs_service_get_settings(temp_service);
-		available = obs_data_has_user_value(settings, "multitrack_video_configuration_url");
-		if (!available && ui->enableMultitrackVideo->isChecked())
-			ui->enableMultitrackVideo->setChecked(false);
+	/* The ladder is the switch. A destination is a multitrack-video session when it has a ladder to ask
+	 * for - the address its card carries (the setting a built-in service ships), the ladder document its
+	 * own profile section carries, or a developer-mode ladder file - and with the card's "Enable GoLive
+	 * API" tick on top of that (hasMultitrackLadder asks both), so what this page greys out follows the
+	 * cards: switch every destination's provider off and the session is plain connections, each encoding on
+	 * the definitions its own card names. The staged model is what is read: Apply writes it, and
+	 * the page states the session the user is about to create (AGENTS 9.1: the value lives at the scope the
+	 * UI exposes it; 9.2: the widget is the source of truth for what the page offers).
+	 *
+	 * What is left in this function is the greying of the advanced Output page: the group box, the
+	 * provider's disclaimer label and the aggregate/tracks/canvas controls used to live on the Stream
+	 * page and are gone with it, so the per-destination cards and this page are the whole surface. */
+	const bool developer_mode = MultitrackVideoDeveloperModeEnabled();
+	bool any_ladder = false;
+	for (const auto &dest : destinationEdits.destinations()) {
+		if (!dest.enabled)
+			continue;
+		if (destinationEdits.hasMultitrackLadder(dest.id, developer_mode)) {
+			any_ladder = true;
+			break;
+		}
 	}
-
-	// Enhanced Broadcasting works on Windows, Apple Silicon Macs, and Linux.
-	// Developer mode is now always enabled (the --enable-multitrack-video-dev flag was removed),
-	// so these checks no longer restrict availability; they are kept for compatibility.
-#if !defined(_WIN32) && !(defined(__APPLE__) && defined(__aarch64__)) && !defined(__linux__)
-	available = available && MultitrackVideoDeveloperModeEnabled();
-#endif
-
-	if (IsCustomService())
-		available = available && MultitrackVideoDeveloperModeEnabled();
-
-	ui->multitrackVideoGroupBox->setVisible(available);
-
-	ui->enableMultitrackVideo->setEnabled(toggle_available);
-
-	ui->multitrackVideoRequestMaxTracks->setEnabled(toggle_available && ui->enableMultitrackVideo->isChecked());
-
-	ui->multitrackVideoMaximumAggregateBitrateLabel->setEnabled(toggle_available &&
-								    ui->enableMultitrackVideo->isChecked());
-	ui->multitrackVideoMaximumAggregateBitrateAuto->setEnabled(toggle_available &&
-								   ui->enableMultitrackVideo->isChecked());
-	ui->multitrackVideoMaximumAggregateBitrate->setEnabled(
-		toggle_available && ui->enableMultitrackVideo->isChecked() &&
-		!ui->multitrackVideoMaximumAggregateBitrateAuto->isChecked());
-
-	ui->multitrackVideoMaximumVideoTracksLabel->setEnabled(toggle_available &&
-							       ui->enableMultitrackVideo->isChecked());
-	ui->multitrackVideoMaximumVideoTracksAuto->setEnabled(toggle_available &&
-							      ui->enableMultitrackVideo->isChecked());
-	ui->multitrackVideoMaximumVideoTracks->setEnabled(toggle_available && ui->enableMultitrackVideo->isChecked() &&
-							  !ui->multitrackVideoMaximumVideoTracksAuto->isChecked());
-	ui->multitrackVideoAdditionalCanvas->setEnabled(toggle_available && ui->enableMultitrackVideo->isChecked());
-
-	ui->multitrackVideoStreamDumpEnable->setVisible(available && MultitrackVideoDeveloperModeEnabled());
-	ui->multitrackVideoOverlayCornerLabel->setVisible(available);
-	ui->multitrackVideoOverlayCorner->setVisible(available);
-	ui->multitrackVideoOverlaySize->setVisible(available);
-	ui->multitrackVideoConfigOverrideEnable->setVisible(available && MultitrackVideoDeveloperModeEnabled());
-	ui->multitrackVideoConfigOverrideLabel->setVisible(available && MultitrackVideoDeveloperModeEnabled());
-	ui->multitrackVideoConfigOverride->setVisible(available && MultitrackVideoDeveloperModeEnabled());
-
-	// The JSON override stays editable while streaming so safe changes can be applied live (see
-	// MultitrackVideoOutput::ApplyConfigOverride). All other multitrack controls still require an inactive output.
-	const bool override_live_editable = ui->enableMultitrackVideo->isChecked() &&
-					   ui->multitrackVideoConfigOverrideEnable->isChecked();
-
-	ui->multitrackVideoStreamDumpEnable->setEnabled(toggle_available && ui->enableMultitrackVideo->isChecked());
-	// The debug overlay can be toggled live while streaming, so it only requires multitrack to be enabled.
-	ui->multitrackVideoOverlayCornerLabel->setEnabled(available && ui->enableMultitrackVideo->isChecked());
-	ui->multitrackVideoOverlayCorner->setEnabled(available && ui->enableMultitrackVideo->isChecked());
-	ui->multitrackVideoOverlaySize->setEnabled(available && ui->enableMultitrackVideo->isChecked());
-	ui->multitrackVideoConfigOverrideEnable->setEnabled(toggle_available && ui->enableMultitrackVideo->isChecked());
-	ui->multitrackVideoConfigOverrideLabel->setEnabled(override_live_editable);
-	ui->multitrackVideoConfigOverride->setEnabled(override_live_editable);
-
-	auto update_simple_output_settings = [&](bool mtv_enabled) {
-		auto recording_uses_stream_encoder = ui->simpleOutRecQuality->currentData().toString() == "Stream";
-		mtv_enabled = mtv_enabled && !recording_uses_stream_encoder;
-
-		ui->simpleOutputVBitrateLabel->setDisabled(mtv_enabled);
-		ui->simpleOutputVBitrate->setDisabled(mtv_enabled);
-
-		ui->simpleOutputABitrateLabel->setDisabled(mtv_enabled);
-		ui->simpleOutputABitrate->setDisabled(mtv_enabled);
-		ui->simpleOutputABitrateMode->setDisabled(mtv_enabled);
-		ui->simpleOutputAQuality->setDisabled(mtv_enabled);
-
-		ui->simpleOutStrEncoderLabel->setDisabled(mtv_enabled);
-		ui->simpleOutStrEncoder->setDisabled(mtv_enabled);
-
-		ui->simpleOutPresetLabel->setDisabled(mtv_enabled);
-		ui->simpleOutPreset->setDisabled(mtv_enabled);
-
-		ui->simpleOutCustomLabel->setDisabled(mtv_enabled);
-		ui->simpleOutCustom->setDisabled(mtv_enabled);
-
-		ui->simpleOutStrAEncoderLabel->setDisabled(mtv_enabled);
-		ui->simpleOutStrAEncoder->setDisabled(mtv_enabled);
-	};
 
 	auto update_advanced_output_settings = [&](bool mtv_enabled) {
 		auto recording_uses_stream_video_encoder = ui->advOutRecEncoder->currentText() == TEXT_USE_STREAM_ENC;
@@ -5827,10 +5774,6 @@ void OBSBasicSettings::UpdateMultitrackVideo()
 
 		ui->advOutEncLabel->setDisabled(disable_video);
 		ui->advOutEncoder->setDisabled(disable_video);
-
-		ui->advOutUseRescale->setDisabled(disable_video);
-		ui->advOutRescale->setDisabled(disable_video);
-		ui->advOutRescaleFilter->setDisabled(disable_video);
 
 		if (streamEncoderProps)
 			streamEncoderProps->SetDisabled(disable_video);
@@ -5880,102 +5823,14 @@ void OBSBasicSettings::UpdateMultitrackVideo()
 		ui->advOutTrack6Bitrate->setDisabled(track6_disabled);
 	};
 
-	if (available) {
-		OBSDataAutoRelease settings;
-		{
-			auto service_name = ui->service->currentText();
-			auto custom_server = ui->customServer->text().trimmed();
-
-			obs_properties_t *props = obs_get_service_properties("rtmp_common");
-			obs_property_t *service = obs_properties_get(props, "service");
-
-			settings = obs_data_create();
-
-			obs_data_set_string(settings, "service", QT_TO_UTF8(service_name));
-			obs_property_modified(service, settings);
-
-			obs_properties_destroy(props);
-		}
-
-		auto multitrack_video_name = QTStr("Basic.Settings.Stream.MultitrackVideoLabel");
-		if (obs_data_has_user_value(settings, "multitrack_video_name"))
-			multitrack_video_name = obs_data_get_string(settings, "multitrack_video_name");
-
-		ui->enableMultitrackVideo->setText(
-			QTStr("Basic.Settings.Stream.EnableMultitrackVideo").arg(multitrack_video_name));
-
-		if (obs_data_has_user_value(settings, "multitrack_video_disclaimer")) {
-			ui->multitrackVideoInfo->setVisible(true);
-			ui->multitrackVideoInfo->setText(obs_data_get_string(settings, "multitrack_video_disclaimer"));
-		} else {
-			ui->multitrackVideoInfo->setText(
-				QTStr("MultitrackVideo.Info").arg(multitrack_video_name, ui->service->currentText()));
-		}
-
-		auto disabled_text = QTStr("Basic.Settings.MultitrackVideoDisabledSettings")
-					     .arg(ui->service->currentText())
-					     .arg(multitrack_video_name);
-
-		ui->multitrackVideoNotice->setText(disabled_text);
-
-		auto mtv_enabled = ui->enableMultitrackVideo->isChecked();
-		ui->multitrackVideoNoticeBox->setVisible(mtv_enabled);
-
-		update_simple_output_settings(mtv_enabled);
-		update_advanced_output_settings(mtv_enabled);
-		update_advanced_output_audio_tracks(mtv_enabled);
-	} else {
-		ui->multitrackVideoNoticeBox->setVisible(false);
-
-		update_simple_output_settings(false);
-		update_advanced_output_settings(false);
-		update_advanced_output_audio_tracks(false);
-	}
-}
-
-void OBSBasicSettings::SimpleStreamAudioEncoderChanged()
-{
-	PopulateSimpleBitrates(ui->simpleOutputABitrate, ui->simpleOutStrAEncoder->currentData().toString() == "opus");
-
-	if (IsSurround(QT_TO_UTF8(ui->channelSetup->currentText())))
-		return;
-
-	RestrictResetBitrates({ui->simpleOutputABitrate}, 320);
-
-	UpdateSimpleAudioBitrateModeUI();
-}
-
-void OBSBasicSettings::SimpleAudioBitrateModeChanged(bool /*vbr*/)
-{
-	UpdateSimpleAudioBitrateModeUI();
-}
-
-void OBSBasicSettings::UpdateSimpleAudioBitrateModeUI()
-{
-	bool available = ui->simpleOutStrAEncoder->currentData().toString() == "aac" && EncoderAvailable("CoreAudio_AAC");
-
-	if (!available) {
-		QSignalBlocker blocker(ui->simpleOutputABitrateMode);
-		ui->simpleOutputABitrateMode->setChecked(false);
-	}
-
-	bool vbr = available && ui->simpleOutputABitrateMode->isChecked();
-
-	ui->simpleOutputABitrateMode->setText(vbr ? "VBR" : "CBR");
-	ui->simpleOutputABitrateMode->setEnabled(available);
-	ui->simpleOutputABitrateMode->setToolTip(
-			QTStr(available ? "Basic.Settings.Output.Simple.ABitrateMode.VBR.Tooltip"
-			     : "Basic.Settings.Output.Simple.ABitrateMode.VBR.Unavailable.Tooltip"));
-	ui->simpleOutputAQuality->setToolTip(QTStr("Basic.Settings.Output.Simple.AQualityTarget.Tooltip"));
-
-	ui->simpleOutputABitrateLabel->setText(vbr ? QTStr("Basic.Settings.Output.AudioQuality")
-	                                         : QTStr("Basic.Settings.Output.AudioBitrate"));
-	if (vbr)
-		ui->simpleOutputABitrateLabel->setBuddy(ui->simpleOutputAQuality);
-	else
-		ui->simpleOutputABitrateLabel->setBuddy(ui->simpleOutputABitrate);
-	ui->simpleOutputABitrate->setVisible(!vbr);
-	ui->simpleOutputAQuality->setVisible(vbr);
+	/* What a multitrack-video session owns, greyed where it is edited: while any enabled destination has
+	 * a ladder to fetch, the stream video and audio encoder pickers, the rescale row and the streaming
+	 * audio-track rows are driven by that ladder, so only a recording that reuses them may touch them.
+	 * The provider's disclaimer label and the group box that used to gate this were Stream-page widgets
+	 * and went with the page; the ladder check above is the rule now, and it reads the staged model
+	 * rather than a service combo box (AGENTS 9.1, 9.2). */
+	update_advanced_output_settings(any_ladder);
+	update_advanced_output_audio_tracks(any_ladder);
 }
 
 void OBSBasicSettings::AdvAudioEncodersChanged()
@@ -6007,17 +5862,19 @@ void OBSBasicSettings::AdvTrackBitrateModeChanged(bool /*vbr*/)
 void OBSBasicSettings::UpdateAdvTrackBitrateModeUI()
 {
 	bool aac_selected = ui->advOutAEncoder->currentData().toString() == "CoreAudio_AAC" ||
-	                    ui->advOutRecAEncoder->currentData().toString() == "CoreAudio_AAC";
+			    ui->advOutRecAEncoder->currentData().toString() == "CoreAudio_AAC";
 	bool available = aac_selected && EncoderAvailable("CoreAudio_AAC");
 
-	QToolButton *track_modes[] = {ui->advOutTrack1BitrateMode, ui->advOutTrack2BitrateMode, ui->advOutTrack3BitrateMode,
-	                              ui->advOutTrack4BitrateMode, ui->advOutTrack5BitrateMode, ui->advOutTrack6BitrateMode};
+	QToolButton *track_modes[] = {ui->advOutTrack1BitrateMode, ui->advOutTrack2BitrateMode,
+				      ui->advOutTrack3BitrateMode, ui->advOutTrack4BitrateMode,
+				      ui->advOutTrack5BitrateMode, ui->advOutTrack6BitrateMode};
 	QSpinBox *track_qualities[] = {ui->advOutTrack1Quality, ui->advOutTrack2Quality, ui->advOutTrack3Quality,
-	                               ui->advOutTrack4Quality, ui->advOutTrack5Quality, ui->advOutTrack6Quality};
+				       ui->advOutTrack4Quality, ui->advOutTrack5Quality, ui->advOutTrack6Quality};
 	QComboBox *track_bitrates[] = {ui->advOutTrack1Bitrate, ui->advOutTrack2Bitrate, ui->advOutTrack3Bitrate,
-	                               ui->advOutTrack4Bitrate, ui->advOutTrack5Bitrate, ui->advOutTrack6Bitrate};
-	QLabel *track_labels[] = {ui->advOutTrack1BitrateLabel, ui->advOutTrack2BitrateLabel, ui->advOutTrack3BitrateLabel,
-	                          ui->advOutTrack4BitrateLabel, ui->advOutTrack5BitrateLabel, ui->advOutTrack6BitrateLabel};
+				       ui->advOutTrack4Bitrate, ui->advOutTrack5Bitrate, ui->advOutTrack6Bitrate};
+	QLabel *track_labels[] = {ui->advOutTrack1BitrateLabel, ui->advOutTrack2BitrateLabel,
+				  ui->advOutTrack3BitrateLabel, ui->advOutTrack4BitrateLabel,
+				  ui->advOutTrack5BitrateLabel, ui->advOutTrack6BitrateLabel};
 
 	for (size_t i = 0; i < 6; i++) {
 		if (!available) {
@@ -6030,14 +5887,14 @@ void OBSBasicSettings::UpdateAdvTrackBitrateModeUI()
 		track_modes[i]->setText(vbr ? "VBR" : "CBR");
 		track_modes[i]->setEnabled(available);
 		track_modes[i]->setToolTip(
-				QTStr(available ? "Basic.Settings.Output.Adv.ABitrateMode.VBR.Tooltip"
-				     : "Basic.Settings.Output.Adv.ABitrateMode.VBR.Unavailable.Tooltip"));
+			QTStr(available ? "Basic.Settings.Output.Adv.ABitrateMode.VBR.Tooltip"
+					: "Basic.Settings.Output.Adv.ABitrateMode.VBR.Unavailable.Tooltip"));
 		track_qualities[i]->setToolTip(QTStr("Basic.Settings.Output.Adv.AQualityTarget.Tooltip"));
 		track_qualities[i]->setVisible(vbr);
 		track_bitrates[i]->setVisible(!vbr);
 
 		track_labels[i]->setText(vbr ? QTStr("Basic.Settings.Output.AudioQuality")
-		                            : QTStr("Basic.Settings.Output.AudioBitrate"));
+					     : QTStr("Basic.Settings.Output.AudioBitrate"));
 		if (vbr)
 			track_labels[i]->setBuddy(track_qualities[i]);
 		else
