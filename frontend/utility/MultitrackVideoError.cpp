@@ -1,10 +1,5 @@
 #include "MultitrackVideoError.hpp"
 
-#include <OBSApp.hpp>
-
-#include <QMessageBox>
-#include <QPushButton>
-
 MultitrackVideoError MultitrackVideoError::critical(QString error)
 {
 	return {Type::Critical, error};
@@ -20,27 +15,10 @@ MultitrackVideoError MultitrackVideoError::cancel()
 	return {Type::Cancel, {}};
 }
 
-bool MultitrackVideoError::ShowDialog(QWidget *parent, const QString &multitrack_video_name) const
-{
-	QMessageBox mb(parent);
-	mb.setTextFormat(Qt::RichText);
-	mb.setWindowTitle(QTStr("Output.StartStreamFailed"));
-
-	if (type == Type::Warning) {
-		mb.setText(error +
-			   QTStr("FailedToStartStream.WarningRetryNonMultitrackVideo").arg(multitrack_video_name));
-		mb.setIcon(QMessageBox::Warning);
-		QAbstractButton *yesButton = mb.addButton(QTStr("Yes"), QMessageBox::YesRole);
-		mb.addButton(QTStr("No"), QMessageBox::NoRole);
-		mb.exec();
-
-		return mb.clickedButton() == yesButton;
-	} else if (type == Type::Critical) {
-		mb.setText(error);
-		mb.setIcon(QMessageBox::Critical);
-		mb.setStandardButtons(QMessageBox::StandardButton::Ok); // cannot continue
-		mb.exec();
-	}
-
-	return false;
-}
+/* ShowDialog was removed on 2026-12-17 with the plain-settings fallback it offered ("do you want to retry
+ * using single encode settings?"). It had had no caller since the 2026-11-22 refusal incident was answered
+ * by refusing the destination and speaking the refusal (AGENTS 9.11): the start path never interrupts the
+ * user for a fetch that libobs will not proceed without (E6a, no modal during Start), the card carries the
+ * reason, and the provider's own warning dialog stays where it has a parent and a stream about to start
+ * that the user can still cancel (HandleGoLiveApiErrors, GoLiveAPI_Network.cpp). What survives here is the
+ * value the surfaces read, not a prompt. */

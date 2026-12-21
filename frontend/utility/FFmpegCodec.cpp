@@ -61,8 +61,7 @@ bool FFCodecAndFormatCompatible(const char *codec, const char *format)
 }
 
 static const unordered_set<string> builtin_codecs = {
-	"h264", "hevc", "av1", "vp9", "prores", "aac", "opus", "alac", "flac", "pcm_s16le", "pcm_s24le",
-	"pcm_f32le",
+	"h264", "hevc", "av1", "vp9", "prores", "aac", "opus", "alac", "flac", "pcm_s16le", "pcm_s24le", "pcm_f32le",
 };
 
 bool IsBuiltinCodec(const char *codec)
@@ -101,6 +100,7 @@ static const unordered_map<string, unordered_set<string>> codec_compat = {
 		 "h264",
 		 "hevc",
 		 "av1",
+		 "vp9",
 		 "aac",
 		 "opus",
 		 "alac",
@@ -114,6 +114,7 @@ static const unordered_map<string, unordered_set<string>> codec_compat = {
 		 "h264",
 		 "hevc",
 		 "av1",
+		 "vp9",
 		 "aac",
 		 "opus",
 		 "alac",
@@ -128,6 +129,7 @@ static const unordered_map<string, unordered_set<string>> codec_compat = {
 		 "h264",
 		 "hevc",
 		 "av1",
+		 "vp9",
 		 "aac",
 		 "opus",
 		 "alac",
@@ -142,6 +144,7 @@ static const unordered_map<string, unordered_set<string>> codec_compat = {
 		 "h264",
 		 "hevc",
 		 "prores",
+		 "vp9",
 		 "aac",
 		 "alac",
 		 "pcm_s16le",
