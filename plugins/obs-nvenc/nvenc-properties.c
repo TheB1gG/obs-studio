@@ -20,6 +20,7 @@ void nvenc_properties_read(struct nvenc_properties *props, obs_data_t *settings)
 
 	props->adaptive_quantization = obs_data_get_bool(settings, "adaptive_quantization");
 	props->lookahead = obs_data_get_bool(settings, "lookahead");
+	props->temporal_filter = obs_data_get_bool(settings, "temporal_filter");
 	props->disable_scenecut = obs_data_get_bool(settings, "disable_scenecut");
 	props->repeat_headers = obs_data_get_bool(settings, "repeat_headers");
 	props->force_cuda_tex = obs_data_get_bool(settings, "force_cuda_tex");
@@ -59,16 +60,31 @@ static void nvenc_defaults_base(enum codec_type codec, obs_data_t *settings)
 
 	obs_data_set_default_bool(settings, "adaptive_quantization", true);
 	obs_data_set_default_bool(settings, "lookahead", caps->lookahead);
+	/* Temporal filtering is off unless a definition asks for it: NV_ENC_TEMPORAL_FILTER_LEVEL's own default
+	 * is LEVEL_0, and the registered value here is also what the encoder form stands on (AGENTS 9.20), so
+	 * it says what the encode really runs - a checkbox a person ticks becomes LEVEL_4 at init. */
+	obs_data_set_default_bool(settings, "temporal_filter", false);
 
 	/* Hidden options */
 	obs_data_set_default_bool(settings, "repeat_headers", false);
 	obs_data_set_default_bool(settings, "force_cuda_tex", false);
 	obs_data_set_default_bool(settings, "disable_scenecut", false);
 
-	/* Per-encoder color defaults: H.264 = 8-bit NV12; HEVC/AV1 = 10-bit P010 (Rec. 709 / Limited). */
+	/* Per-encoder color defaults: H.264 = 8-bit NV12; HEVC/AV1 = 10-bit P010.
+	 *
+	 * The RANGE and the MATRIX are the video mode's to own, not the encoder's: this function's
+	 * values land in the settings obs_data as DEFAULTS, and libobs' apply_encoder_color_settings
+	 * reads them into the encoder's published preference - which acquire_encoder_only_mix then
+	 * honours OVER the base canvas. A default of VIDEO_RANGE_PARTIAL here therefore recorded a
+	 * [Video] ColorRange=Full canvas as limited-range HEVC, VUI and container alike, with nothing
+	 * in the log to say the video mode had been overridden (measured 2026-12-06). "Default" is the
+	 * honest plugin default: it means "the encoder has no opinion", and libobs then follows the
+	 * canvas. A definition that names a range still writes the key as a user value and still wins.
+	 * Neither key is read raw by this plugin - NVENC takes its colour semantics from the mix it is
+	 * fed - so changing the default moves no encode of its own. */
 	obs_data_set_default_string(settings, "color_format", codec == CODEC_H264 ? "NV12" : "P010");
-	obs_data_set_default_int(settings, "color_space", VIDEO_CS_709);
-	obs_data_set_default_int(settings, "color_range", VIDEO_RANGE_PARTIAL);
+	obs_data_set_default_int(settings, "color_space", VIDEO_CS_DEFAULT);
+	obs_data_set_default_int(settings, "color_range", VIDEO_RANGE_DEFAULT);
 }
 
 void h264_nvenc_defaults(obs_data_t *settings)
@@ -115,6 +131,30 @@ static bool rate_control_modified(obs_properties_t *ppts, obs_property_t *p, obs
 	obs_property_set_visible(p, !lossless);
 
 	return true;
+}
+
+/* Whether the temporal-filtering checkbox has anything to offer this codec on this machine.
+ *
+ * Two independent gates, and the second one is the reason the box was missing rather than the first: the field
+ * NV_ENC_CONFIG_*::tfLevel only exists from SDK 12.2 (HEVC) / 13.0 (H.264, AV1), and the GPU/driver has to
+ * report NV_ENC_CAPS_SUPPORT_TEMPORAL_FILTER - a probe whose answer read_codec_caps (nvenc-helpers.c) already
+ * collected into encoder_caps::temporal_filter, next to the note that it is broken before the 551.21 driver,
+ * and that nothing in the plugin ever read. */
+static bool temporal_filter_supported(enum codec_type codec, const struct encoder_caps *caps)
+{
+#ifdef NVENC_12_2_OR_LATER
+#if defined(NVENC_13_0_OR_LATER)
+	UNUSED_PARAMETER(codec);
+	const bool has_field = true; /* h264Config, hevcConfig and av1Config each carry tfLevel */
+#else
+	const bool has_field = codec == CODEC_HEVC; /* the HEVC config was the only one with the field */
+#endif
+	return has_field && caps->temporal_filter != 0;
+#else
+	UNUSED_PARAMETER(codec);
+	UNUSED_PARAMETER(caps);
+	return false;
+#endif
 }
 
 obs_properties_t *nvenc_properties_internal(enum codec_type codec)
@@ -228,6 +268,23 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec)
 	p = obs_properties_add_bool(props, "adaptive_quantization", obs_module_text("AdaptiveQuantization"));
 	obs_property_set_long_description(p, obs_module_text("AdaptiveQuantization.ToolTip"));
 
+	/* Temporal filtering - the SDK's tfLevel, and a checkbox rather than a list because
+	 * NV_ENC_TEMPORAL_FILTER_LEVEL names exactly two values, LEVEL_0 and LEVEL_4 (nvenc.c:
+	 * nvenc_apply_temporal_filter). A codec-config filter, independent of the two boxes above, and until now
+	 * reachable only by typing opts="tfLevel=4" into the custom-options field below. */
+	if (temporal_filter_supported(codec, caps)) {
+		p = obs_properties_add_bool(props, "temporal_filter", obs_module_text("TemporalFilter"));
+		obs_property_set_long_description(p, obs_module_text("TemporalFilter.ToolTip"));
+	}
+
+	/* The session's resize headroom (nvenc.c: initialize_params, apply_nvenc_resize): with nothing reserved
+	 * the session cannot grow after it is created, which is what a live picture switch does. The frontend
+	 * asks for the pair's larger half itself; the fields stay exposed because a value written into a
+	 * definition is the definition's own and is never overwritten, and because a ladder that outgrows the
+	 * pair is then fixable here instead of by a restart. */
+	obs_properties_add_int(props, "max_encode_width", obs_module_text("MaxEncodeWidth"), 0, 16384, 2);
+	obs_properties_add_int(props, "max_encode_height", obs_module_text("MaxEncodeHeight"), 0, 16384, 2);
+
 	if (num_encoder_devices() > 1) {
 		obs_properties_add_int(props, "device", obs_module_text("GPU"), -1, num_encoder_devices(), 1);
 	}
@@ -236,9 +293,11 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec)
 		obs_properties_add_int(props, "bf", obs_module_text("BFrames"), 0, caps->bframes, 1);
 	}
 
-	/* H.264 supports this, but seems to cause issues with some decoders,
-	 * so restrict it to the custom options field for now. */
-	if (caps->bref_modes && codec != CODEC_H264) {
+	/* The codec's own caps query decides: upstream restricted H.264 to the custom-options field
+	 * over third-party decoder issues, not over any NVENC limitation (nvenc.c writes
+	 * useBFramesAsRef into the h264/hevc/av1 config alike), so all three codecs show it when the
+	 * encoder reports bref modes. */
+	if (caps->bref_modes) {
 		p = obs_properties_add_list(props, "bframe_ref_mode", obs_module_text("BFrameRefMode"),
 					    OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
 

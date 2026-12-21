@@ -25,7 +25,8 @@ struct adapter_caps {
 	bool supports_av1 = false;
 	bool supports_hevc = false;
 	bool supports_vp9 = false;
-	struct vp9_caps vp9{}; /* runtime-probed VP9 profile/format capabilities */
+	struct vp9_caps vp9{};    /* runtime-probed VP9 profile/format capabilities */
+	struct rgb444_caps rgb{}; /* runtime-probed 4:4:4 / identity-RGB capabilities */
 };
 
 static std::vector<uint64_t> luid_order;
@@ -122,6 +123,86 @@ static void probe_vp9_profiles(mfxLoader loader, uint32_t mfx_adapter_idx, struc
 	MFXClose(session);
 }
 
+/* Runtime capability probe for the 4:4:4 / identity-RGB carrier (struct rgb444_caps).
+ *
+ * Why a probe and not a table: a colour format the adapter cannot encode must not appear in the
+ * standard "Color Format" dropdown, must not be mapped by the plugin's get_video_info, and must not
+ * be accepted by obs_qsv_create(). The only witness of what this adapter with this driver can do is
+ * MFXVideoENCODE_Query on it, so the answer is asked and never assumed - the same rule
+ * probe_vp9_profiles() above follows for the VP9 profiles.
+ *
+ * The request mirrors the one the plugin really makes for a 4:4:4 / identity-RGB encode:
+ * QSV_Encoder_Internal.cpp's video_fmt_y410 branch (MFX_FOURCC_Y410, MFX_CHROMAFORMAT_YUV444,
+ * 10-bit, Shift = 0) with the profile obs_qsv11.c derives for it (MFX_PROFILE_HEVC_REXT for HEVC).
+ * 8-bit RGB asks are covered by the 10-bit answer because they ride this same 10-bit container
+ * (the values zero-extend), which is what obs_qsv_video_info_hevc_tex does.
+ *
+ * Two strictness rules, both against a false "supported": MFX_ERR_NONE is required (a warning means
+ * the driver MODIFIED the request, and a request that had to be modified is not the encode the
+ * offer promises), and the returned FourCC/ChromaFormat must still be Y410/4:4:4 (a driver that
+ * quietly keeps 4:2:0 must not turn an RGB offer on). LowPower is left at UNKNOWN so the answer
+ * holds for the fixed-function and the general path alike - the encoder sets it per platform. */
+static bool probe_444_one(mfxSession session, mfxU32 codec, mfxU16 profile, const char *label)
+{
+	mfxVideoParam p;
+	memset(&p, 0, sizeof(p));
+	p.mfx.CodecId = codec;
+	p.mfx.CodecProfile = profile;
+	p.mfx.RateControlMethod = MFX_RATECONTROL_CBR;
+	p.mfx.TargetKbps = 6000;
+	p.mfx.MaxKbps = 6000;
+	p.AsyncDepth = 1;
+	p.IOPattern = MFX_IOPATTERN_IN_SYSTEM_MEMORY;
+	p.mfx.FrameInfo.FourCC = MFX_FOURCC_Y410;
+	p.mfx.FrameInfo.ChromaFormat = MFX_CHROMAFORMAT_YUV444;
+	p.mfx.FrameInfo.BitDepthLuma = 10;
+	p.mfx.FrameInfo.BitDepthChroma = 10;
+	p.mfx.FrameInfo.Shift = 0; /* Y410 packs 3x10 bits in 32: NOT left-shifted */
+	p.mfx.FrameInfo.Width = 1920;
+	p.mfx.FrameInfo.Height = 1088; // aligned to 16
+	p.mfx.FrameInfo.FrameRateExtN = 60;
+	p.mfx.FrameInfo.FrameRateExtD = 1;
+	p.mfx.FrameInfo.PicStruct = MFX_PICSTRUCT_PROGRESSIVE;
+	p.mfx.GopPicSize = 120;
+	p.mfx.GopRefDist = 1;
+
+	MFXVideoENCODE *enc = new MFXVideoENCODE(session);
+	mfxVideoParam out = p;
+	mfxStatus sts = enc->Query(&p, &out);
+	enc->Close();
+	delete enc;
+
+	const bool kept_444 = (out.mfx.FrameInfo.FourCC == MFX_FOURCC_Y410) &&
+			      (out.mfx.FrameInfo.ChromaFormat == MFX_CHROMAFORMAT_YUV444);
+	printf("  [444] %-22s -> status=%d (%s) kept444=%d returnedProfile=%u\n", label, (int)sts,
+	       (sts == MFX_ERR_NONE) ? "OK" : ((sts == MFX_ERR_UNSUPPORTED) ? "UNSUPPORTED" : "other"), (int)kept_444,
+	       (unsigned)out.mfx.CodecProfile);
+	fflush(stdout);
+
+	return (sts == MFX_ERR_NONE) && kept_444;
+}
+
+/* Probe the 4:4:4 / identity-RGB carrier for both codecs on the given MFX adapter
+ * (spec-style runtime detection, see struct rgb444_caps). A session that cannot be created
+ * leaves both bits false, which is the safe direction: nothing 4:4:4 gets offered. */
+static void probe_rgb444(mfxLoader loader, uint32_t mfx_adapter_idx, struct rgb444_caps *caps)
+{
+	memset(caps, 0, sizeof(*caps));
+
+	mfxSession session = nullptr;
+	if (MFXCreateSession(loader, mfx_adapter_idx, &session) != MFX_ERR_NONE || !session) {
+		printf("  [444] MFXCreateSession failed for adapter %u\n", mfx_adapter_idx);
+		return;
+	}
+
+#if ENABLE_HEVC
+	caps->hevc_y410 = probe_444_one(session, MFX_CODEC_HEVC, MFX_PROFILE_HEVC_REXT, "HEVC REXT / Y410");
+#endif
+	caps->avc_y410 = probe_444_one(session, MFX_CODEC_AVC, MFX_PROFILE_AVC_HIGH, "AVC HIGH / Y410");
+
+	MFXClose(session);
+}
+
 static inline uint32_t get_adapter_idx(uint32_t adapter_idx, LUID luid)
 {
 	for (size_t i = 0; i < luid_order.size(); i++) {
@@ -161,6 +242,11 @@ static bool get_adapter_caps(IDXGIFactory *factory, mfxLoader loader, mfxSession
 	// before MFXEnumImplementations so it still runs if that call fails.
 	probe_vp9_profiles(loader, mfx_idx, &caps.vp9);
 	caps.supports_vp9 = caps.vp9.encoder_supported;
+
+	// 4:4:4 / identity-RGB: the same runtime-detection rule (see struct rgb444_caps). These two
+	// bits are what the "Color Format" dropdown, obs_qsv_video_info* and obs_qsv_create() key off,
+	// so the offer can never be wider than what this adapter has answered for.
+	probe_rgb444(loader, mfx_idx, &caps.rgb);
 
 	mfxImplDescription *idesc;
 	mfxStatus sts = MFXEnumImplementations(loader, mfx_idx, MFX_IMPLCAPS_IMPLDESCSTRUCTURE,
@@ -372,6 +458,39 @@ static void run_vp9_probe(mfxLoader loader)
 	MFXClose(session);
 }
 
+/* --rgbprobe: the same two MFXVideoENCODE_Query calls the adapter probe makes, printed with their
+ * raw status, so a "why is RGB (not) offered for this encoder" question is answerable from a shell
+ * without a recording. Run: obs-qsv-test.exe --rgbprobe */
+static void run_rgb444_probe(mfxLoader loader)
+{
+	printf("=== 4:4:4 / identity-RGB QSV Query diagnostic ===\n");
+
+	mfxConfig cfg = MFXCreateConfig(loader);
+	mfxVariant v;
+	v.Type = MFX_VARIANT_TYPE_U32;
+	v.Data.U32 = MFX_IMPL_TYPE_HARDWARE;
+	MFXSetConfigFilterProperty(cfg, (const mfxU8 *)"mfxImplDescription.Impl", v);
+	v.Data.U32 = INTEL_VENDOR_ID;
+	MFXSetConfigFilterProperty(cfg, (const mfxU8 *)"mfxImplDescription.VendorID", v);
+
+	mfxSession session = nullptr;
+	mfxStatus sts = MFXCreateSession(loader, 0, &session);
+	if (sts != MFX_ERR_NONE || !session) {
+		printf("MFXCreateSession failed: %d\n", (int)sts);
+		return;
+	}
+
+	mfxVersion ver;
+	MFXQueryVersion(session, &ver);
+	printf("VPL runtime version: %u.%u\n", ver.Major, ver.Minor);
+
+	struct rgb444_caps caps;
+	probe_rgb444(loader, 0, &caps);
+	printf("=> hevc_y410_444=%d avc_y410_444=%d\n", (int)caps.hevc_y410, (int)caps.avc_y410);
+
+	MFXClose(session);
+}
+
 int main(int argc, char *argv[])
 try {
 	ComPtr<IDXGIFactory> factory;
@@ -389,9 +508,12 @@ try {
 	/* parse expected LUID order                                 */
 
 	bool vp9probe = false;
+	bool rgbprobe = false;
 	for (int i = 1; i < argc; i++) {
 		if (std::string(argv[i]) == "--vp9probe")
 			vp9probe = true;
+		else if (std::string(argv[i]) == "--rgbprobe")
+			rgbprobe = true;
 		else
 			luid_order.push_back(strtoull(argv[i], NULL, 16));
 	}
@@ -409,6 +531,11 @@ try {
 
 	if (vp9probe) {
 		run_vp9_probe(loader);
+		return 0;
+	}
+
+	if (rgbprobe) {
+		run_rgb444_probe(loader);
 		return 0;
 	}
 
@@ -448,6 +575,8 @@ try {
 		printf("vp9_p3_y410=%s\n", caps.vp9.profile3_y410_10bit ? "true" : "false");
 		printf("vp9_max_width=%u\n", (unsigned)caps.vp9.max_width);
 		printf("vp9_max_height=%u\n", (unsigned)caps.vp9.max_height);
+		printf("hevc_y410_444=%s\n", caps.rgb.hevc_y410 ? "true" : "false");
+		printf("avc_y410_444=%s\n", caps.rgb.avc_y410 ? "true" : "false");
 	}
 
 	return 0;

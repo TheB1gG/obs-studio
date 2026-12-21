@@ -22,8 +22,7 @@ bool log_sdk_version()
 
 	deckLinkIterator = CreateDeckLinkIteratorInstance();
 	if (deckLinkIterator == NULL) {
-		blog(LOG_WARNING,
-		     "A DeckLink iterator could not be created.  The DeckLink drivers may not be installed");
+		blog(LOG_DEBUG, "A DeckLink iterator could not be created.  The DeckLink drivers may not be installed");
 		return false;
 	}
 

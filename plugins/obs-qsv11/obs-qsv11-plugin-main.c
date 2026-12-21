@@ -110,6 +110,24 @@ bool obs_module_load(void)
 		}
 	}
 
+	/* The 4:4:4 / identity-RGB answer of the runtime probe, stated once per Intel adapter. This is
+	 * what decides whether a "Color Format" dropdown offers RGB at all for the QSV encoders (see
+	 * struct rgb444_caps and qsv_444_carrier_supported), so "why does this encoder have no RGB
+	 * entry" is answerable from the log - and the gate that pins the offer (t84-rgb-offer) compares
+	 * its own reading of the dropdown with these lines in the same session, in both directions: an
+	 * entry present without a "supported" here is a bug, and so is an entry missing after one. */
+	for (size_t i = 0; i < adapter_count; i++) {
+		struct adapter_info *adapter = &adapters[i];
+		if (!adapter->is_intel)
+			continue;
+		blog(LOG_INFO, "[qsv] 4:4:4/RGB capability detection: adapter %zu (dgpu=%d):", i,
+		     (int)adapter->is_dgpu);
+		blog(LOG_INFO, "    HEVC Y410 (4:4:4 / identity-RGB carrier): %s",
+		     adapter->rgb.hevc_y410 ? "supported" : "unsupported");
+		blog(LOG_INFO, "    AVC  Y410 (4:4:4 input):                  %s",
+		     adapter->rgb.avc_y410 ? "supported" : "unsupported");
+	}
+
 	if (avc_supported) {
 		obs_register_encoder(&obs_qsv_encoder_tex_v2);
 		obs_register_encoder(&obs_qsv_encoder_tex);

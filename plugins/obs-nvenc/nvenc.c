@@ -155,6 +155,7 @@ static bool apply_nvenc_reconfigure(struct nvenc_data *enc)
 	/* our submission accounting so get_encoded_packet() never locks (and */
 	/* blocks on) bitstreams or DTS entries that will never be filled.    */
 	enc->buffers_queued = 0;
+	enc->lock_oom = 0;
 	deque_free(&enc->dts_list);
 	deque_init(&enc->dts_list);
 	enc->cur_bitstream = enc->next_bitstream;
@@ -1438,11 +1439,19 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		output_delay = buf_count - 1;
 	}
 
-	buf_count = min(128, buf_count);
+	/* The ring has to sit above the gate, not only above the pipeline. get_encoded_packet()
+	 * opens at output_delay and the keyframe-grid math keeps the queue at output_delay-1
+	 * (pipeline_delay in nvenc_encode_base), so the slots above the gate are the headroom the
+	 * driver is allowed to fill. A ring of gate+2 leaves it one encode away from exhausting the
+	 * bitstream buffers it was handed, and nvEncLockBitstream answers
+	 * NV_ENC_ERR_OUT_OF_MEMORY. Measured 2026-11-23 on a provider rendition naming preset p6,
+	 * multipass qres, bf 2 and opts "lookaheadDepth=2": the ring came out at 20 and the gate at
+	 * 18, and the top track died at its second lock. */
+	buf_count = min(128, max(buf_count, output_delay + config->frameIntervalP * 2 + 4));
 	enc->buf_count = buf_count;
 
 	/* Ensure the gate opens before the overflow guard fires. */
-	output_delay = min(output_delay, buf_count - 2);
+	output_delay = min(output_delay, (int)enc->buf_count - 2);
 	enc->output_delay = output_delay;
 
 	info("pipeline params: gopLength=%d frameIntervalP=%d bf=%d buf_count=%d output_delay=%d",
@@ -1455,14 +1464,31 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		 * the pipeline holds extra frames before emitting output, delaying
 		 * ring-frame outputs by one full pipeline depth. The ring therefore
 		 * needs 2x depth headroom. */
-		const int lkd_bound = enc->buf_count / 2 - config->frameIntervalP - 8;
+		const int lkd_bound = (int)enc->buf_count / 2 - config->frameIntervalP - 8;
 		if (lkd_bound >= 0) {
 			config->rcParams.enableLookahead = 1;
 			config->rcParams.lookaheadDepth = min(rc_lookahead, lkd_bound);
 			config->rcParams.disableIadapt = 0;
 			config->rcParams.disableBadapt = 0;
 		} else {
+			/* The ring cannot hold a lookahead pipeline at any depth, so clear it on the
+			 * CONFIG and not only on the local flag. rcParams.enableLookahead and
+			 * rcParams.lookaheadDepth came from the preset - p6/hq ships a depth of 16 -
+			 * while the ring above was sized from rc_lookahead, which a provider's "opts"
+			 * lookaheadDepth token has already overridden. Leaving the preset's depth in
+			 * place creates a driver pipeline deeper than the ring it was given: that is
+			 * the pair ("lookahead: false (16 frames)" beside "buf_count=20
+			 * output_delay=18") the 2026-11-23 session died on. Name the refusal, because
+			 * the request came from settings the user can read, and a silent clamp teaches
+			 * them the number is decorative (AGENTS 9.14). */
+			const int preset_depth = (int)config->rcParams.lookaheadDepth;
 			lookahead = false;
+			config->rcParams.enableLookahead = 0;
+			config->rcParams.lookaheadDepth = 0;
+			info("lookahead does not fit the %d-slot ring (bound %d at frameIntervalP %d): cleared on the "
+			     "config, which carried depth %d from the preset - a pipeline deeper than the ring "
+			     "overruns the bitstream buffers",
+			     (int)enc->buf_count, lkd_bound, (int)config->frameIntervalP, preset_depth);
 		}
 	}
 
@@ -1642,6 +1668,54 @@ static void nvenc_apply_identity_vui(struct nvenc_data *enc)
 	}
 }
 
+#ifdef NVENC_12_2_OR_LATER
+/* The one writer of the temporal-filtering level - NVENC's tfLevel.
+ *
+ * WHERE IT SITS IN THE SDK, and why the box was missing: tfLevel is a **codec-config** field
+ * (h264Config / hevcConfig / av1Config), not a rate-control bit, and NV_ENC_TEMPORAL_FILTER_LEVEL names exactly
+ * two values - LEVEL_0 = 0 and LEVEL_4 = 4 - so the honest control is a checkbox and the value written is 0 or
+ * 4. The capability it is gated on, NV_ENC_CAPS_SUPPORT_TEMPORAL_FILTER, was already being collected per codec
+ * into encoder_caps::temporal_filter by read_codec_caps (nvenc-helpers.c, with the "broken prior to the 551.21
+ * driver" note) and read by nobody; until this property existed the only way to ask for temporal filtering was
+ * the hidden custom-options string, where nvenc-opts-parser.c applies APPLY_INT_OPT(tfLevel, ...) for HEVC from
+ * SDK 12.2 and for H.264/AV1 from 13.0.
+ *
+ * Called before apply_user_args in each init path, so opts="tfLevel=N" still wins - the string remains the
+ * escape hatch for a level this SDK does not name. A checkbox on a GPU that reports no support is refused out
+ * loud rather than handed to the driver: a request that cannot be honoured is spoken.
+ *
+ * THE SECOND GATE, and the one the box alone does not cover: the header documents tfLevel for all three codecs
+ * (h264Config, hevcConfig, av1Config alike) as "Temporal filter feature is supported only if frameIntervalP >=
+ * 5" - it is a codec-config filter that works along the B-frame pyramid, so it needs at least four B-frames.
+ * config->frameIntervalP is bf + 1 (set above in init_encoder_base, and 0 for an all-intra GOP), so a
+ * definition or a provider rendition that names fewer than four B-frames and asks for the filter is not a
+ * preference the driver negotiates: nvEncCreateEncoder answers NV_ENC_ERR_INVALID_PARAM (err 8) and the whole
+ * connection dies in init. Measured 2026-12-13 on a real Twitch Go-Live start - the ladder's 1440p60 HEVC rendition
+ * carries bf 1, the box was ticked, and the encoder never got past create while the card said nothing. Skipped
+ * and said, like the capability above. */
+static void nvenc_apply_temporal_filter(struct nvenc_data *enc, NV_ENC_TEMPORAL_FILTER_LEVEL *tf,
+					const char *codec_name)
+{
+	if (!enc->props.temporal_filter)
+		return;
+	if (!get_encoder_caps(enc->codec)->temporal_filter) {
+		warn("%s: temporal filtering was asked for, but this GPU/driver reports no support for it - "
+		     "encoding without it",
+		     codec_name);
+		return;
+	}
+	if (enc->config.frameIntervalP < 5) {
+		warn("%s: temporal filtering was asked for, but NVENC supports it only with frameIntervalP >= 5 "
+		     "(at least 4 B-frames): this encode runs frameIntervalP=%d, b-frames=%d - encoding without it",
+		     codec_name, (int)enc->config.frameIntervalP, (int)enc->props.bf);
+		return;
+	}
+
+	*tf = NV_ENC_TEMPORAL_FILTER_LEVEL_4;
+	info("%s: temporal filtering enabled (tfLevel = %d)", codec_name, (int)*tf);
+}
+#endif
+
 static bool init_encoder_h264(struct nvenc_data *enc, obs_data_t *settings)
 {
 	bool lossless = strcmp(enc->props.rate_control, "lossless") == 0;
@@ -1716,6 +1790,10 @@ static bool init_encoder_h264(struct nvenc_data *enc, obs_data_t *settings)
 	}
 
 	h264_config->outputPictureTimingSEI = 1;
+#ifdef NVENC_13_0_OR_LATER
+	/* Before apply_user_args, so an opts="tfLevel=N" keeps the last word. */
+	nvenc_apply_temporal_filter(enc, &h264_config->tfLevel, "H.264");
+#endif
 
 	/* -------------------------- */
 	/* profile                    */
@@ -1784,6 +1862,10 @@ static bool init_encoder_hevc(struct nvenc_data *enc, obs_data_t *settings)
 
 	hevc_config->sliceMode = 3;
 	hevc_config->sliceModeData = 1;
+#ifdef NVENC_12_2_OR_LATER
+	/* Before apply_user_args, so an opts="tfLevel=N" keeps the last word. */
+	nvenc_apply_temporal_filter(enc, &hevc_config->tfLevel, "HEVC");
+#endif
 
 	hevc_config->useBFramesAsRef = (NV_ENC_BFRAME_REF_MODE)enc->props.bframe_ref_mode;
 
@@ -1969,6 +2051,10 @@ static bool init_encoder_av1(struct nvenc_data *enc, obs_data_t *settings)
 	av1_config->numFwdRefs = 1;
 	av1_config->numBwdRefs = 1;
 	av1_config->repeatSeqHdr = 1;
+#ifdef NVENC_13_0_OR_LATER
+	/* Before apply_user_args, so an opts="tfLevel=N" keeps the last word. */
+	nvenc_apply_temporal_filter(enc, &av1_config->tfLevel, "AV1");
+#endif
 
 #ifdef NVENC_13_0_OR_LATER
 	if (is_10_bit(enc) && is_hdr(voi->colorspace)) {
@@ -2413,6 +2499,27 @@ static bool get_encoded_packet(struct nvenc_data *enc, bool finalize)
 				return true;
 			}
 
+			/* A pipeline deeper than the ring also starves the driver of bitstream buffers: with
+			 * every slot queued and none produced, nvEncLockBitstream answers
+			 * NV_ENC_ERR_OUT_OF_MEMORY. While the ring still has a slot a submission can go into,
+			 * that is a "come back once the pipeline has moved" - leave the frame queued (no
+			 * consume, no DTS pop) and try again on the next submission, so an over-deep config
+			 * costs latency instead of the session. Measured 2026-11-23: the fatal path here
+			 * killed the top track of a multitrack session 68 ms after its first packet, the
+			 * muxer's header watchdog then closed the connection, and the session published one
+			 * frame in total. Bounded by the ring size, so a pipeline that never produces
+			 * anything is still fatal. */
+			if (!finalize && err == NV_ENC_ERR_OUT_OF_MEMORY && enc->lock_oom < enc->buf_count &&
+			    (uint32_t)enc->buffers_queued < enc->buf_count - 1) {
+				enc->lock_oom++;
+				if (enc->lock_oom == 1 || enc->lock_oom == enc->buf_count)
+					warn("bitstream buffers exhausted (err=10) with %u of %u slots queued: retrying "
+					     "the lock (%u of %u) - the pipeline outlives the ring sized for it",
+					     (unsigned)enc->buffers_queued, (unsigned)enc->buf_count,
+					     (unsigned)enc->lock_oom, (unsigned)enc->buf_count);
+				return true;
+			}
+
 			/* During finalize (EOS flush), the driver may have already
 			 * released its internal encode resources. OUT_OF_MEMORY means
 			 * no more output will be produced - stop flushing gracefully. */
@@ -2430,6 +2537,8 @@ static bool get_encoded_packet(struct nvenc_data *enc, bool finalize)
 			      (int)err, (unsigned)enc->buffers_queued, (unsigned)enc->buf_count);
 			return false;
 		}
+
+		enc->lock_oom = 0;
 
 		if (enc->first_packet) {
 			NV_ENC_SEQUENCE_PARAM_PAYLOAD payload = {0};
@@ -2732,6 +2841,21 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	if (obs_encoder_has_roi(enc->encoder))
 		add_roi(enc, &params);
 
+	/* A consumer attached while this encoder was already encoding - a recording on the shared
+	 * encoder, a fan-out destination started mid-session: libobs raised a keyframe request
+	 * because that consumer's packet gate (send_first_video_packet) drops every packet until
+	 * it has seen a keyframe, so without a fresh IDR it receives a whole GOP of undecodable
+	 * stream while the consumers already attached keep playing.  forceIDR restarts the
+	 * driver's idrPeriod from this frame, so a grouped encoder must not take one off-grid. */
+	if (obs_encoder_keyframe_requested(enc->encoder)) {
+		if (obs_encoder_is_in_group(enc->encoder)) {
+			info("keyframe request dropped: grouped encoder keeps its shared keyframe grid");
+		} else {
+			params.encodePicFlags |= NV_ENC_PIC_FLAG_FORCEIDR;
+			info("forcing IDR for a consumer that attached mid-session (pts=%lld)", (long long)pts);
+		}
+	}
+
 	/* Forced IDR at a shared boundary to re-anchor an off-grid session (see
 	 * nvenc_schedule_reanchor): the driver restarts its idrPeriod from any IDR, so one
 	 * on-grid IDR restores keyframe alignment with the sibling tracks. */
@@ -2858,8 +2982,22 @@ static void nvenc_soft_video_info(void *data, struct video_scale_info *info)
 static void nvenc_tex_video_info(void *data, struct video_scale_info *info)
 {
 	UNUSED_PARAMETER(data);
-	/* Override to GBRA for BGRA to enable RGB texture encoding without colour conversion. */
-	if (info->format == VIDEO_FORMAT_BGRA) {
+	/* Override to GBRA for BGRA to enable RGB texture encoding without colour conversion.
+	 *
+	 * The identity-RGB request is matched in EVERY spelling that means "raw components under the
+	 * identity matrix": the canvas layouts (BGRA/RGBA/BGRX/BGR3) and the delivery layout this branch
+	 * itself produces (GBRA/GBRP), which is what a definition or a provider ladder names directly -
+	 * GBRA is the name obs_encoder_video_tex_active(), nvenc_identity_rgb_active() and this fork's
+	 * container writers all key the identity VUI/colr box on. GBRA was absent here, so a request
+	 * already spoken in the encoder's own language fell through to get_preferred_format(), which
+	 * answers NV12 for anything it does not recognise: libobs saw a lossy conversion, refused the
+	 * format and the encode came out 4:2:0 - measured 2026-12-05 (t82 rgb-def cells).
+	 *
+	 * The planar 8-bit members (GBRP) and the alpha-less packed ones are lossless repacks onto the
+	 * AYUV carrier this layout is stored in: same RGB family, same 8 bits, same 1x1 subsampling. */
+	if (info->format == VIDEO_FORMAT_BGRA || info->format == VIDEO_FORMAT_RGBA ||
+	    info->format == VIDEO_FORMAT_BGRX || info->format == VIDEO_FORMAT_BGR3 ||
+	    info->format == VIDEO_FORMAT_GBRA || info->format == VIDEO_FORMAT_GBRP) {
 		info->format = VIDEO_FORMAT_GBRA;
 		info->range = VIDEO_RANGE_FULL;
 		info->colorspace = VIDEO_CS_SRGB;
@@ -2925,6 +3063,11 @@ static bool nvenc_h264_is_color_format_supported(void *type_data, enum video_for
 	case VIDEO_FORMAT_I444:
 	case VIDEO_FORMAT_NV12:
 	case VIDEO_FORMAT_BGRA:
+		/* GBRA is the identity-RGB delivery layout nvenc_tex_video_info produces and
+		 * nvenc_identity_rgb_active() keys the Identity-matrix VUI on; the High 4:4:4
+		 * Predictive profile carries it (the HEVC encoder, which has no callback here and
+		 * falls back to video_format_texture_supported(), already offers it). */
+	case VIDEO_FORMAT_GBRA:
 		return true;
 	default:
 		return false;

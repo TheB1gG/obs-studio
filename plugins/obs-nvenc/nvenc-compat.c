@@ -117,10 +117,16 @@ static void nvenc_defaults_base(enum codec_type codec, obs_data_t *settings)
 	obs_data_set_default_int(settings, "bf", 2);
 	obs_data_set_default_bool(settings, "repeat_headers", false);
 
-	/* Per-encoder color defaults: H.264 = 8-bit NV12; HEVC/AV1 = 10-bit P010 (Rec. 709 / Limited). */
+	/* Per-encoder color defaults: H.264 = 8-bit NV12; HEVC/AV1 = 10-bit P010. The matrix and the
+	 * range are left to the video mode: these ids (jim_nvenc, ffmpeg_nvenc, obs_nvenc_*_cuda)
+	 * reroute to the same NVENC create, which reads neither key - it takes its colour from the mix
+	 * it is fed. A default of VIDEO_RANGE_PARTIAL here used to be read by libobs as the user's
+	 * choice and force the mix limited (fixed on the libobs side 2026-12-06, see
+	 * apply_encoder_color_settings); DEFAULT also keeps these encoders' property list honest, which
+	 * would otherwise display "Limited" over an encode that follows the canvas (AGENTS 9.2). */
 	obs_data_set_default_string(settings, "color_format", codec == CODEC_H264 ? "NV12" : "P010");
-	obs_data_set_default_int(settings, "color_space", VIDEO_CS_709);
-	obs_data_set_default_int(settings, "color_range", VIDEO_RANGE_PARTIAL);
+	obs_data_set_default_int(settings, "color_space", VIDEO_CS_DEFAULT);
+	obs_data_set_default_int(settings, "color_range", VIDEO_RANGE_DEFAULT);
 }
 
 static void h264_nvenc_defaults(obs_data_t *settings)

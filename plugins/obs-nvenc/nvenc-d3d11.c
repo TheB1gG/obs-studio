@@ -1727,7 +1727,9 @@ static struct handle_tex *get_ht_from_handle(struct nvenc_data *enc, uint32_t ha
 			return ht;
 	}
 
-	info("new input texture handle %u", (unsigned)handle);
+	/* A diagnostic of the D3D11 handle table, printed once per texture: at info it announced every encoder
+	 * start and every live resize of a normal session. */
+	debug("new input texture handle %u", (unsigned)handle);
 	hr = device->lpVtbl->OpenSharedResource(device, (HANDLE)(uintptr_t)handle, &IID_ID3D11Texture2D, &input_tex);
 	if (FAILED(hr)) {
 		error_hr("OpenSharedResource failed");

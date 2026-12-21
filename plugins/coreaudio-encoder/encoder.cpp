@@ -1034,6 +1034,12 @@ static void aac_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, "samplerate", 0); //match input
 	obs_data_set_default_int(settings, "bitrate", find_matching_bitrate(128));
 	obs_data_set_default_bool(settings, "allow he-aac", false); // AAC-LC is the most compatible profile
+	/* A quality target of 0 is the codec's floor, and aac_create reads it whenever "vbr" is on (:451-457) -
+	 * so ticking Variable Bit Rate without touching the slider would encode at the worst quality the codec
+	 * offers, which reads as the switch being broken. 127 is the top of the range the property exposes and is
+	 * what "I asked for VBR" means until a number is chosen; the value is not read while VBR is off. */
+	obs_data_set_default_bool(settings, "vbr", false);
+	obs_data_set_default_int(settings, "quality_target", 127);
 }
 
 template<typename Func>
@@ -1277,6 +1283,25 @@ static bool samplerate_updated(obs_properties_t *props, obs_property_t *prop, ob
 	return false;
 }
 
+/* The two rate-control fields are one choice, not two: aac_create reads "vbr" and then looks at either
+ * "quality_target" or "bitrate" - never both (:451-464). One writer applies the whole visible state, so the
+ * checkbox, the bitrate list and the quality target cannot disagree (AGENTS 9.19). */
+static void apply_rate_control_visibility(obs_properties_t *props, bool vbr)
+{
+	if (obs_property_t *bitrate = obs_properties_get(props, "bitrate"))
+		obs_property_set_visible(bitrate, !vbr);
+	if (obs_property_t *quality = obs_properties_get(props, "quality_target"))
+		obs_property_set_visible(quality, vbr);
+}
+
+static bool vbr_updated(obs_properties_t *props, obs_property_t *, obs_data_t *settings)
+{
+	apply_rate_control_visibility(props, obs_data_get_bool(settings, "vbr"));
+	/* True always: the view re-reads the visible flags on a true return (properties-view.cpp:2167-2170),
+	 * and a form whose rows are already right costs one rebuild, not a stale row. */
+	return true;
+}
+
 static obs_properties_t *aac_properties(void *data)
 {
 
@@ -1287,16 +1312,50 @@ static obs_properties_t *aac_properties(void *data)
 
 	obs_property_set_modified_callback(sample_rates, samplerate_updated);
 
+	/* The rate-control mode the encoder actually implements. aac_create reads "vbr" and selects
+	 * kAudioCodecBitRateControlMode_Variable over _Constant with it (:509), and in that mode it targets
+	 * "quality_target" (0-127) instead of a bitrate (:451-457) - both keys were read and neither was ever
+	 * published, so the form offered a bitrate for a stream the user had no way to make variable-rate, and
+	 * the "Variable bitrate mode is not supported" fallback at :533 was unreachable from the UI. */
+	obs_property_t *vbr = obs_properties_add_bool(props, "vbr", obs_module_text("UseVBR"));
+	obs_property_set_long_description(vbr, obs_module_text("UseVBR.Info"));
+	obs_property_set_modified_callback(vbr, vbr_updated);
+
+	obs_properties_add_int(props, "quality_target", obs_module_text("QualityTarget"), 0, 127, 1);
+
 	obs_property_t *bit_rates = obs_properties_add_list(props, "bitrate", obs_module_text("Bitrate"),
 							    OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_set_long_description(bit_rates, obs_module_text("Bitrate.Info"));
 
 	obs_properties_add_bool(props, "allow he-aac", obs_module_text("AllowHEAAC"));
 
+	/* The state has to be written here as well as by the callback, because construction is not a
+	 * transition: a consequence installed by a connect never runs for the value a widget already holds
+	 * (AGENTS 9.19). The type-string path of OBSPropertiesView::ReloadProperties covers the definition
+	 * forms - it calls obs_properties_apply_settings() before any widget is built (properties-view.cpp:
+	 * 101-104), which fires vbr_updated with the settings the def carries - but a view built over a live
+	 * encoder object takes the other branch and gets no such call, so that one reads the instance's own
+	 * settings here. obs_encoder_get_settings returns an incremented reference (AGENTS 3b), so it is
+	 * released, and it is asked only when there is an instance to ask. */
+	bool initial_vbr = false;
 	if (data) {
 		ca_encoder *ca = static_cast<ca_encoder *>(data);
-		add_samplerates(sample_rates, ca);
-		add_bitrates(bit_rates, ca);
+		if (ca->encoder) {
+			obs_data_t *current = obs_encoder_get_settings(ca->encoder);
+			initial_vbr = current && obs_data_get_bool(current, "vbr");
+			obs_data_release(current);
+		}
 	}
+	apply_rate_control_visibility(props, initial_vbr);
+
+	/* Filled whether or not an encoder instance exists. get_samplerates() and get_bitrates() enumerate the
+	 * codec's own capabilities from the static aac_formats list when ca is null - that is the path
+	 * find_matching_bitrate() already takes at :1002 - so gating the two calls on `data` left both boxes on
+	 * screen with nothing in them. The definitions pane asks for properties from the encoder **type**, with
+	 * no encoder behind them, so that is the shape a person meets when they create a definition: an empty
+	 * "Output Sample Rate" that reads as a codec supporting no sample rate at all. */
+	add_samplerates(sample_rates, static_cast<ca_encoder *>(data));
+	add_bitrates(bit_rates, static_cast<ca_encoder *>(data));
 
 	return props;
 }

@@ -242,7 +242,13 @@ void check_adapters(struct adapter_info *adapters, size_t *adapter_count)
 		adapter->vp9.max_width = (uint32_t)config_get_int(config, section, "vp9_max_width");
 		adapter->vp9.max_height = (uint32_t)config_get_int(config, section, "vp9_max_height");
 		adapter->vp9.encoder_supported = adapter->vp9.profile0_nv12_8bit || adapter->vp9.profile1_ayuv_8bit ||
-		                                 adapter->vp9.profile2_p010_10bit || adapter->vp9.profile3_y410_10bit;
+						 adapter->vp9.profile2_p010_10bit || adapter->vp9.profile3_y410_10bit;
+
+		// Runtime-probed 4:4:4 / identity-RGB capability (see struct rgb444_caps). A key the
+		// subprocess never printed reads false, which is the safe direction: the format stays
+		// unoffered instead of being offered and refused later.
+		adapter->rgb.hevc_y410 = config_get_bool(config, section, "hevc_y410_444");
+		adapter->rgb.avc_y410 = config_get_bool(config, section, "avc_y410_444");
 	}
 
 fail:
