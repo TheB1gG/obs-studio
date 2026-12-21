@@ -47,3 +47,11 @@ bool OBSBasic::RemoveCanvas(OBSCanvas canvas)
 
 	return false;
 }
+
+void OBSBasic::ReleaseLoadedCanvases()
+{
+	/* OBS::Canvas's destructor removes and releases; clearing the vector here runs that while the
+	 * core is still alive, which is the window a quit path that never closes this window would
+	 * otherwise leave open across obs_shutdown() (the census in obs_free_data is the witness). */
+	canvases.clear();
+}

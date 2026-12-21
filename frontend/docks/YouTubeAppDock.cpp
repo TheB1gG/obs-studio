@@ -44,7 +44,8 @@ bool YouTubeAppDock::IsYTServiceSelected()
 	if (!cef_js_avail)
 		return false;
 
-	obs_service_t *service_obj = OBSBasic::Get()->GetService();
+	/* R3: the dock reads the service the streaming dependents resolve to - the first enabled destination's. */
+	obs_service_t *service_obj = OBSBasic::Get()->StreamingDependentService().Get();
 	OBSDataAutoRelease settings = obs_service_get_settings(service_obj);
 	const char *service = obs_data_get_string(settings, "service");
 	return IsYouTubeService(service);
@@ -164,7 +165,8 @@ void YouTubeAppDock::BroadcastSelected(const char *stream_id)
 // both 'ACCOUNT' and 'STREAM_KEY' modes supported
 void YouTubeAppDock::IngestionStarted()
 {
-	obs_service_t *service_obj = OBSBasic::Get()->GetService();
+	/* R3: the dock reads the service the streaming dependents resolve to - the first enabled destination's. */
+	obs_service_t *service_obj = OBSBasic::Get()->StreamingDependentService().Get();
 	OBSDataAutoRelease settings = obs_service_get_settings(service_obj);
 	const char *service = obs_data_get_string(settings, "service");
 	if (IsYouTubeService(service)) {
@@ -186,7 +188,8 @@ void YouTubeAppDock::IngestionStarted(const char *stream_id, streaming_mode_t mo
 // both 'ACCOUNT' and 'STREAM_KEY' modes supported
 void YouTubeAppDock::IngestionStopped()
 {
-	obs_service_t *service_obj = OBSBasic::Get()->GetService();
+	/* R3: the dock reads the service the streaming dependents resolve to - the first enabled destination's. */
+	obs_service_t *service_obj = OBSBasic::Get()->StreamingDependentService().Get();
 	OBSDataAutoRelease settings = obs_service_get_settings(service_obj);
 	const char *service = obs_data_get_string(settings, "service");
 
@@ -280,7 +283,8 @@ void YouTubeAppDock::Update()
 
 	// if streaming already run, let's notify YT about past event
 	if (OBSBasic::Get()->StreamingActive()) {
-		obs_service_t *service_obj = OBSBasic::Get()->GetService();
+		/* R3: the dock reads the service the streaming dependents resolve to - the first enabled destination's. */
+		obs_service_t *service_obj = OBSBasic::Get()->StreamingDependentService().Get();
 		OBSDataAutoRelease settings = obs_service_get_settings(service_obj);
 		if (IsUserSignedIntoYT()) {
 			channelId.clear(); // renew channelId

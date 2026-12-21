@@ -20,6 +20,8 @@
 #include "OBSBasic.hpp"
 #include "OBSBasicStats.hpp"
 
+#include <utility/ForkLinks.hpp>
+
 #include <dialogs/OBSAbout.hpp>
 #include <dialogs/OBSBasicAdvAudio.hpp>
 #include <dialogs/OBSBasicFilters.hpp>
@@ -40,7 +42,6 @@
 #if defined(_WIN32) || defined(WHATSNEW_ENABLED)
 #include <utility/WhatsNewInfoThread.hpp>
 #endif
-#include <wizards/AutoConfig.hpp>
 
 #include <qt-wrappers.hpp>
 
@@ -169,9 +170,7 @@ void OBSBasic::on_actionRemux_triggered()
 		return;
 	}
 
-	const char *mode = config_get_string(activeConfiguration, "Output", "Mode");
-	const char *path = strcmp(mode, "Advanced") ? config_get_string(activeConfiguration, "SimpleOutput", "FilePath")
-						    : config_get_string(activeConfiguration, "AdvOut", "RecFilePath");
+	const char *path = GetCurrentOutputPath();
 
 	OBSRemux *remuxDlg;
 	remuxDlg = new OBSRemux(path, this);
@@ -203,8 +202,6 @@ void OBSBasic::on_action_Settings_triggered()
 	}
 
 	settings_already_executing = false;
-
-	UpdateConfigOverridePresetDock();
 
 	if (restart) {
 		QMessageBox::StandardButton button =
@@ -263,6 +260,18 @@ void OBSBasic::UploadLog(const char *subdir, const char *file, const bool crash)
 	BPtr<char> fileString{ReadLogFile(subdir, file)};
 
 	if (!fileString)
+		return;
+
+	/* The destination is obsproject.com — upstream's log host, which is also what the web
+	 * log analyzer this menu links to runs on. Fork policy keeps both (the analyzer is
+	 * genuinely useful and the fork has no reason to rebuild it), but a log file carries
+	 * the machine name, the installed paths, the encoder settings and the stream-server
+	 * hostname, so handing one over is the person's decision and never a side effect of a
+	 * menu click. */
+	const QString what = crash ? QTStr("Basic.LogUpload.Confirm.Crash") : QTStr("Basic.LogUpload.Confirm.Log");
+	if (OBSMessageBox::question(this, QTStr("Basic.LogUpload.Confirm.Title"),
+				    QTStr("Basic.LogUpload.Confirm.Text").arg(what)) !=
+	    QMessageBox::StandardButton::Yes)
 		return;
 
 	if (!*fileString)
@@ -410,19 +419,22 @@ void OBSBasic::openLogDialog(const QString &text, const bool crash)
 
 void OBSBasic::on_actionHelpPortal_triggered()
 {
-	QUrl url = QUrl("https://obsproject.com/help", QUrl::TolerantMode);
+	/* Fork policy: the help destinations are this repository's, not upstream's portal. */
+	QUrl url = QUrl(FORK_HELP_URL, QUrl::TolerantMode);
 	QDesktopServices::openUrl(url);
 }
 
 void OBSBasic::on_actionWebsite_triggered()
 {
-	QUrl url = QUrl("https://obsproject.com", QUrl::TolerantMode);
+	QUrl url = QUrl(FORK_REPO_URL, QUrl::TolerantMode);
 	QDesktopServices::openUrl(url);
 }
 
 void OBSBasic::on_actionDiscord_triggered()
 {
-	QUrl url = QUrl("https://obsproject.com/discord", QUrl::TolerantMode);
+	/* Upstream's Discord invite is upstream's community channel; the fork's conversation
+	 * happens on its own repository until it has a place of its own to point at. */
+	QUrl url = QUrl(FORK_DISCUSSIONS_URL, QUrl::TolerantMode);
 	QDesktopServices::openUrl(url);
 }
 
@@ -446,9 +458,12 @@ void OBSBasic::on_actionShowWhatsNew_triggered()
 
 void OBSBasic::on_actionReleaseNotes_triggered()
 {
-	QString addr("https://github.com/obsproject/obs-studio/releases");
-	QUrl url(QString("%1/%2").arg(addr, obs_get_version_string()), QUrl::TolerantMode);
-	QDesktopServices::openUrl(url);
+	/* The fork's own release list, from utility/ForkLinks.hpp. Upstream opened
+	 * its releases page here and appended obs_get_version_string() to it, which
+	 * is a CMake describe rather than a tag - so the URL 404s even for upstream.
+	 * A fork build that landed there showed the user somebody else's site and a
+	 * missing page, which is two defects in one line. */
+	QDesktopServices::openUrl(QUrl(QString(FORK_RELEASES_URL), QUrl::TolerantMode));
 }
 
 void OBSBasic::on_actionShowSettingsFolder_triggered()
@@ -624,14 +639,6 @@ void OBSBasic::on_actionMainUndo_triggered()
 void OBSBasic::on_actionMainRedo_triggered()
 {
 	undo_s.redo();
-}
-
-void OBSBasic::on_autoConfigure_triggered()
-{
-	AutoConfig test(this);
-	test.setModal(true);
-	test.show();
-	test.exec();
 }
 
 void OBSBasic::on_stats_triggered()
