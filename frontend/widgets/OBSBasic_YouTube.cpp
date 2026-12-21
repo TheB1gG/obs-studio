@@ -36,7 +36,8 @@ void OBSBasic::YouTubeActionDialogOk(const QString &broadcast_id, const QString 
 				     bool autostart, bool autostop, bool start_now)
 {
 	//blog(LOG_DEBUG, "Stream key: %s", QT_TO_UTF8(key));
-	obs_service_t *service_obj = GetService();
+	/* R3: the service the streaming dependents resolve to - the first enabled destination's. */
+	obs_service_t *service_obj = StreamingDependentService().Get();
 	OBSDataAutoRelease settings = obs_service_get_settings(service_obj);
 
 	const std::string a_key = QT_TO_UTF8(key);

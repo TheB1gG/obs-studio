@@ -76,11 +76,7 @@ bool OBSBasic::LoadService()
 
 	/* Enforce Opus on WHIP if needed */
 	if (strcmp(obs_service_get_protocol(service), "WHIP") == 0) {
-		const char *option = config_get_string(activeConfiguration, "SimpleOutput", "StreamAudioEncoder");
-		if (strcmp(option, "opus") != 0)
-			config_set_string(activeConfiguration, "SimpleOutput", "StreamAudioEncoder", "opus");
-
-		option = config_get_string(activeConfiguration, "AdvOut", "AudioEncoder");
+		const char *option = config_get_string(activeConfiguration, "AdvOut", "AudioEncoder");
 
 		const char *encoder_codec = obs_get_encoder_codec(option);
 		if (!encoder_codec || strcmp(encoder_codec, "opus") != 0)
@@ -119,4 +115,29 @@ void OBSBasic::SetService(obs_service_t *newService)
 	if (newService) {
 		service = newService;
 	}
+}
+
+OBSService OBSBasic::StreamingDependentService()
+{
+	/* R3: the profile-service dependents resolve to the first enabled destination - the same ordering
+	 * contract the destinations page documents ("the first enabled destination is what the legacy
+	 * streaming API reports"). A live session's entry already holds its service object; otherwise the
+	 * model builds one from whatever describes the destination. The profile's own service is the
+	 * fallback for a profile with no destinations at all. */
+	for (const auto &dest : streamingDestinations.destinations()) {
+		if (!dest.enabled)
+			continue;
+
+		for (const auto &runtime : streamRuntimes) {
+			if (runtime.id == dest.id && runtime.service)
+				return OBSService(runtime.service);
+		}
+
+		OBSService created = streamingDestinations.createService(dest.id);
+		if (created)
+			return created;
+		break; /* the first enabled destination has no endpoint: nothing to resolve to */
+	}
+
+	return OBSService(GetService());
 }
