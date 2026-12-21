@@ -548,8 +548,8 @@ void flv_packet_start(struct encoder_packet *packet, enum video_id_t codec, uint
 // SEQ_START with an explicit dts offset - used to re-emit a track's codec header mid-stream
 // (e.g. after an NVENC live-resolution change), where the tag must carry the current stream
 // timestamp instead of the raw/unoffset value used for stream-start headers.
-void flv_packet_start_ts(struct encoder_packet *packet, enum video_id_t codec, int32_t dts_offset, uint8_t **output, size_t *size,
-                          size_t idx)
+void flv_packet_start_ts(struct encoder_packet *packet, enum video_id_t codec, int32_t dts_offset, uint8_t **output,
+			 size_t *size, size_t idx)
 {
 	flv_packet_ex(packet, codec, dts_offset, output, size, PACKETTYPE_SEQ_START, idx);
 }
@@ -691,7 +691,6 @@ void flv_packet_metadata(enum video_id_t codec_id, uint8_t **output, size_t *siz
 	*size = data.bytes.num;
 }
 
-
 /* ------------------------------------------------------------------------- */
 /* VP9 enhanced-FLV / eRTMP sequence header (vpcC decoder configuration)     */
 /*                                                                           */
@@ -786,32 +785,103 @@ size_t flv_build_vp9_seq_header(uint8_t *dst, const struct video_output_info *in
 	if (!dst || !info)
 		return 0;
 
+	/* Profile, subsampling and bit depth all come from the mix this track encodes, never
+	 * from a constant: the field used to hard-code "QSV VP9 streams are always 4:2:0" and
+	 * derive the profile from the bit depth alone, which mis-described the software VP9
+	 * (libvpx-vp9) - that encoder delivers 4:2:2/4:4:4 in 8/10/12 bits and planar RGB, and
+	 * a vpcC saying 420/profile-0 over a profile-3 bitstream is the container contradicting
+	 * the stream (AGENTS 9.20). VP9's own profile table is the law here: profile 0 = 420@8,
+	 * 1 = 422/444@8, 2 = 420@10/12, 3 = 422/444@10/12 (libvpxenc cfg_vp9_pix_fmt). */
 	int bit_depth = 8;
+	int chroma; /* VPX_SUBSAMPLING_*: 0 = 4:2:0, 1 = 4:2:2, 2 = 4:4:4 */
+	bool rgb_family = false;
+
 	switch (info->format) {
+	/* 4:2:0 */
+	case VIDEO_FORMAT_I420:
+	case VIDEO_FORMAT_NV12:
+		chroma = 0;
+		break;
 	case VIDEO_FORMAT_I010:
 	case VIDEO_FORMAT_P010:
-	case VIDEO_FORMAT_I210:
 		bit_depth = 10;
+		chroma = 0;
+		break;
+	case VIDEO_FORMAT_YUV420P12:
+		bit_depth = 12;
+		chroma = 0;
+		break;
+	/* 4:2:2 (P216 is libobs' 10-bit semi-planar 4:2:2 carrier) */
+	case VIDEO_FORMAT_I422:
+		chroma = 1;
+		break;
+	case VIDEO_FORMAT_I210:
+	case VIDEO_FORMAT_P216:
+		bit_depth = 10;
+		chroma = 1;
+		break;
+	case VIDEO_FORMAT_YUV422P12:
+		bit_depth = 12;
+		chroma = 1;
+		break;
+	/* 4:4:4, and the planar RGB carriers, which are 4:4:4-shaped with an identity matrix
+	 * (I412 is libobs' 12-bit 4:4:4, video-io.h; the YUV444P10 spellings arrive from the
+	 * shared dropdown and may be delivered 10-bit by a future carrier) */
+	case VIDEO_FORMAT_I444:
+		chroma = 2;
+		break;
+	case VIDEO_FORMAT_YUV444P10:
+		bit_depth = 10;
+		chroma = 2;
 		break;
 	case VIDEO_FORMAT_I412:
-	case VIDEO_FORMAT_YA2L:
+	case VIDEO_FORMAT_YUV444P12:
 		bit_depth = 12;
+		chroma = 2;
+		break;
+	case VIDEO_FORMAT_GBRP:
+		chroma = 2;
+		rgb_family = true;
+		break;
+	case VIDEO_FORMAT_R10P:
+		bit_depth = 10;
+		chroma = 2;
+		rgb_family = true;
+		break;
+	case VIDEO_FORMAT_GBRP12:
+		bit_depth = 12;
+		chroma = 2;
+		rgb_family = true;
 		break;
 	default:
-		bit_depth = 8;
+		chroma = 0;
 		break;
 	}
 
-	// QSV VP9 streams are always 4:2:0. Profile follows the bit depth, mirroring
-	// FFmpeg's derivation for unknown profiles with 4:2:0 subsampling.
-	int profile = (bit_depth == 8) ? 0 : 2;
+	int profile;
+	if (chroma == 0)
+		profile = (bit_depth == 8) ? 0 : 2;
+	else
+		profile = (bit_depth == 8) ? 1 : 3;
+
 	int level = vp9_level_from((int)info->width, (int)info->height, info->fps_num, info->fps_den);
 
 	uint8_t pri = 0, trc = 0, spc = 0;
-	vp9_color_info(info->colorspace, &pri, &trc, &spc);
+	if (rgb_family) {
+		/* Identity matrix, unspecified primaries/transfer - the same triple the fork's
+		 * other VP9 tag writers use for an RGB encode (mp4-mux-internal.h's
+		 * preferred_colour_values: pri=2, trc=2, spc=0, full), so the sequence header
+		 * cannot contradict the colr box or the Matroska Colour element. */
+		pri = 2;
+		trc = 2;
+		spc = 0;
+	} else {
+		vp9_color_info(info->colorspace, &pri, &trc, &spc);
+	}
 
-	int full_range = (info->range == VIDEO_RANGE_FULL) ? 1 : 0;
-	int chroma_subsample = 0; // VPX_SUBSAMPLING_420_VERTICAL
+	/* Raw RGB components are always full range (the VP9 colour config's color_range for an
+	 * identity matrix); a YUV delivery takes what its mix says. */
+	int full_range = (rgb_family || info->range == VIDEO_RANGE_FULL) ? 1 : 0;
 
 	dst[0] = 1; // version
 	dst[1] = 0; // flags (3 bytes, big-endian)
@@ -819,7 +889,7 @@ size_t flv_build_vp9_seq_header(uint8_t *dst, const struct video_output_info *in
 	dst[3] = 0;
 	dst[4] = (uint8_t)profile;
 	dst[5] = (uint8_t)level;
-	dst[6] = (uint8_t)((bit_depth << 4) | (chroma_subsample << 1) | full_range);
+	dst[6] = (uint8_t)((bit_depth << 4) | (chroma << 1) | full_range);
 	dst[7] = pri;
 	dst[8] = trc;
 	dst[9] = spc;

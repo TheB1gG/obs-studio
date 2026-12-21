@@ -20,6 +20,12 @@
 #include "rtmp-hevc.h"
 #include "rtmp-av1.h"
 
+/* Defined in flv-mux.c, declared in flv-mux.h - but flv-mux.h is not includable here (its
+ * video_id_t enumerators collide with mp4-mux-internal.h's mp4_codec), so the one function
+ * this file reuses is declared directly. The 12-byte record it builds is the VPCodec
+ * Configuration Record of ISO/IEC 14496-15, the same payload movenc writes into a vpcC box. */
+extern size_t flv_build_vp9_seq_header(uint8_t *dst, const struct video_output_info *info);
+
 #include <obs-avc.h>
 #include <obs-hevc.h>
 #include <obs-module.h>
@@ -148,6 +154,15 @@ static size_t mp4_write_free(struct mp4_mux *mux)
 	return 16;
 }
 
+/* Movie-level timescale (mvhd/tkhd/elst segment_duration). Like Matroska's Info/TimecodeScale
+ * this governs how finely the file's own duration is written down: the historical 1000
+ * quantised every movie-scale timestamp to a whole millisecond, which is the very
+ * precision the obs-deps matroska patch (0004-matroska-webm-10us-timecode-scale) just
+ * lifted to 10 us for MKV/WebM. Track sample timings are unaffected - mdhd keeps the
+ * exact fps/sample-rate timebase - so this only sharpens durations, edit-list lengths
+ * and every movie-scale field written from it. */
+#define MOVIE_TIMESCALE 100000
+
 /// 8.2.2 Movie Header Box
 static size_t mp4_write_mvhd(struct mp4_mux *mux)
 {
@@ -159,7 +174,7 @@ static size_t mp4_write_mvhd(struct mp4_mux *mux)
 	for (size_t i = 0; i < mux->tracks.num; i++) {
 		struct mp4_track *track = &mux->tracks.array[i];
 		if (track->type == TRACK_VIDEO) {
-			duration = util_mul_div64(track->duration, 1000, track->timebase_den);
+			duration = util_mul_div64(track->duration, MOVIE_TIMESCALE, track->timebase_den);
 			break;
 		}
 	}
@@ -171,12 +186,12 @@ static size_t mp4_write_mvhd(struct mp4_mux *mux)
 	if (extended_ts) {
 		s_wb64(s, mux->creation_time); // creation time
 		s_wb64(s, mux->creation_time); // modification time
-		s_wb32(s, 1000);               // timescale
+		s_wb32(s, MOVIE_TIMESCALE);    // timescale
 		s_wb64(s, duration);           // duration (0 for fragmented)
 	} else {
 		s_wb32(s, (uint32_t)mux->creation_time); // creation time
 		s_wb32(s, (uint32_t)mux->creation_time); // modification time
-		s_wb32(s, 1000);                         // timescale
+		s_wb32(s, MOVIE_TIMESCALE);              // timescale
 		s_wb32(s, (uint32_t)duration);           // duration (0 for fragmented)
 	}
 
@@ -210,7 +225,7 @@ static size_t mp4_write_tkhd(struct mp4_mux *mux, struct mp4_track *track)
 	struct serializer *s = mux->serializer;
 	size_t start = serializer_get_pos(s);
 
-	uint64_t duration = util_mul_div64(track->duration, 1000, track->timebase_den);
+	uint64_t duration = util_mul_div64(track->duration, MOVIE_TIMESCALE, track->timebase_den);
 	bool extended_ts = duration > UINT32_MAX || mux->creation_time > UINT32_MAX;
 	uint8_t version = extended_ts ? 1 : 0;
 
@@ -782,9 +797,39 @@ static size_t mp4_write_prores(struct mp4_mux *mux, obs_encoder_t *enc)
 }
 
 /// VP9 ISOBMFF (ISO/IEC 14496-15) VP9 Sample Entry.
-/// Unlike avcC/hvcC/av1C, VP9 in MP4 carries no mandatory decoder-config box:
-/// each frame is self-describing via its frame header, so a bare VisualSampleEntry
-/// with the 'vp09' tag is sufficient for players.
+/// VP9 in MP4 carries no *mandatory* decoder-config box - each frame is self-describing via
+/// its frame header - but FFmpeg's movenc writes a 'vpcC' (VPCodecConfigurationRecord) for
+/// every VP9 track (mov_write_vpcc_tag), and it is what a demuxer reads for profile/bit
+/// depth/colour without parsing a frame, so the fork's writer emits one too, synthesised from
+/// the track's own mix exactly like the eRTMP sequence header does (flv_build_vp9_seq_header).
+static size_t mp4_write_vpcC(struct mp4_mux *mux, obs_encoder_t *enc)
+{
+	struct serializer *s = mux->serializer;
+
+	uint8_t *header;
+	size_t size;
+	/* The encoder's answer is the 12-byte VPCodecConfiguration record (obs-ffmpeg-vp9.c
+	 * synthesises it; a DKIF from some future libvpx build is NOT a vpcC and must not be
+	 * pasted into one, hence the size gate). */
+	if (!obs_encoder_get_extra_data(enc, &header, &size) || size != 12)
+		return 0;
+
+	video_t *video = obs_encoder_video(enc);
+	const struct video_output_info *info = video ? video_output_get_info(video) : NULL;
+	if (!info)
+		return 0;
+
+	uint8_t vpcc[12];
+	size_t n = flv_build_vp9_seq_header(vpcc, info);
+	if (!n)
+		return 0;
+
+	size_t box_size = n + 8;
+	write_box(s, box_size, "vpcC");
+	s_write(s, vpcc, n);
+	return box_size;
+}
+
 static size_t mp4_write_vp09(struct mp4_mux *mux, obs_encoder_t *enc)
 {
 	struct serializer *s = mux->serializer;
@@ -793,6 +838,9 @@ static size_t mp4_write_vp09(struct mp4_mux *mux, obs_encoder_t *enc)
 	write_box(s, 0, "vp09");
 
 	mp4_write_visual_sample_entry(mux, enc);
+
+	// vpcC
+	mp4_write_vpcC(mux, enc);
 
 	// colr
 	mp4_write_colr(mux, enc);
@@ -1843,7 +1891,7 @@ static size_t mp4_write_elst(struct mp4_mux *mux, struct mp4_track *track)
 
 	s_wb32(s, 1); // entry count
 
-	uint64_t duration = util_mul_div64(track->duration, 1000, track->timebase_den);
+	uint64_t duration = util_mul_div64(track->duration, MOVIE_TIMESCALE, track->timebase_den);
 	uint64_t delay = 0;
 
 	if (track->type == TRACK_VIDEO && !(mux->flags & MP4_USE_NEGATIVE_CTS)) {
@@ -1867,7 +1915,7 @@ static size_t mp4_write_elst(struct mp4_mux *mux, struct mp4_track *track)
 	} else if (track->type == TRACK_AUDIO && track->first_pts < 0) {
 		delay = util_mul_div64(llabs(track->first_pts), track->timescale, track->timebase_den);
 		/* Subtract priming delay from total duration */
-		duration -= util_mul_div64(delay, 1000, track->timescale);
+		duration -= util_mul_div64(delay, MOVIE_TIMESCALE, track->timescale);
 	}
 
 	s_wb32(s, (uint32_t)duration); // segment_duration (movie timescale)
@@ -2515,7 +2563,7 @@ static inline uint64_t get_longest_track_duration(struct mp4_mux *mux)
 
 	for (size_t i = 0; i < mux->tracks.num; i++) {
 		struct mp4_track *track = &mux->tracks.array[i];
-		uint64_t track_dur = util_mul_div64(track->duration, 1000, track->timebase_den);
+		uint64_t track_dur = util_mul_div64(track->duration, MOVIE_TIMESCALE, track->timebase_den);
 
 		if (track_dur > dur)
 			dur = track_dur;

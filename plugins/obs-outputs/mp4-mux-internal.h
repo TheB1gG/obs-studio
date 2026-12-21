@@ -327,27 +327,22 @@ static inline void get_colour_information(obs_encoder_t *enc, uint16_t *pri, uin
 	video_t *video = obs_encoder_video(enc);
 	const struct video_output_info *info = video_output_get_info(video);
 
-	/* Prefer the encoder's published color settings (set by encoders that encode in a
-	 * fixed format/space/range independent of the base video info, e.g. x264). This keeps
-	 * the nclx box consistent with the stream's SPS VUI. */
-	enum video_format fmt = obs_encoder_get_preferred_video_format(enc);
-	enum video_colorspace cs = obs_encoder_get_preferred_color_space(enc);
-	enum video_range_type rg = obs_encoder_get_preferred_range(enc);
+	/* One owner for the whole decision, in libobs (obs-encoder.c): the mix the encoder is fed wins
+	 * over the values it published, because for a texture encoder the published values can be a
+	 * REQUEST the pipeline answered differently. Measured 2026-12-05: a definition naming GBRA on
+	 * obs_nvenc_hevc_tex drew "requested video format GBRA is not supported for GPU texture
+	 * encoding. The encoder requires NV12, which would require a lossy conversion", the mix came up
+	 * NV12/limited, and this function's preference-first rule wrote gbr/pc into the colr box over a
+	 * bitstream saying bt709/tv - the defect this batch exists to remove, surviving here because this
+	 * writer had its own copy of the rule. */
+	enum video_format fmt;
+	enum video_colorspace cs;
+	enum video_range_type rg;
+	obs_encoder_get_delivery_colour(enc, &cs, &rg, &fmt);
 
-	/* Raw RGB components (identity matrix) - same nclx signalling as the BGRA fix. */
-	bool is_rgb_family =
-		(fmt == VIDEO_FORMAT_BGRA) || (fmt == VIDEO_FORMAT_R10L) || (fmt == VIDEO_FORMAT_R10P) ||
-		(fmt == VIDEO_FORMAT_GBRP12) || (fmt == VIDEO_FORMAT_GBR10) || (fmt == VIDEO_FORMAT_GBRA);
-
-	/* Encoders that deliver an identity-RGB texture (e.g. NVENC's GBRA/GBR10) encode raw
-	 * RGB components with no YUV transform, but do not publish a preferred format. Detect
-	 * that from the active delivery texture so the nclx box matches the SPS VUI instead of
-	 * falling back to the (YUV-oriented) base video info, which would write BT.709/limited
-	 * and conflict with the identity-RGB/full-range VUI in the stream. */
-	if (!is_rgb_family && (obs_encoder_video_tex_active(enc, VIDEO_FORMAT_GBR10) ||
-			       obs_encoder_video_tex_active(enc, VIDEO_FORMAT_GBRA))) {
-		is_rgb_family = true;
-	}
+	/* Raw RGB components (identity matrix) - the same question obs-nvenc's
+	 * nvenc_identity_rgb_active() and obs-qsv11.c's (Y410, SRGB, FULL) triple answer. */
+	const bool is_rgb_family = obs_encoder_is_identity_rgb(enc);
 
 	if (fmt != VIDEO_FORMAT_NONE || cs != VIDEO_CS_DEFAULT || is_rgb_family) {
 		preferred_colour_values(cs, is_rgb_family, pri, trc, spc);
