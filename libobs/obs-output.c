@@ -993,6 +993,21 @@ static struct caption_track_data *create_caption_track()
 	return rval;
 }
 
+/* S2: name the frame-sync view this output consumes. See obs.h. */
+bool obs_output_set_encoder_group(obs_output_t *output, obs_encoder_group_t *group)
+{
+	if (!obs_output_valid(output, "obs_output_set_encoder_group"))
+		return false;
+	if (active(output)) {
+		blog(LOG_WARNING, "%s: tried to set the encoder group of output \"%s\" while it is still active!",
+		     __FUNCTION__, output->context.name);
+		return false;
+	}
+
+	output->encoder_group = group;
+	return true;
+}
+
 void obs_output_set_video_encoder2(obs_output_t *output, obs_encoder_t *encoder, size_t idx)
 {
 	if (!obs_output_valid(output, "obs_output_set_video_encoder2"))
@@ -2112,19 +2127,41 @@ static bool purge_encoder_group_keyframe_data(obs_output_t *output, size_t idx)
 
 /* Check whether keyframes are emitted from all grouped encoders, and log
  * if keyframes haven't been emitted from all grouped encoders. */
+
+/* S2: is this packet's encoder a **shared** member of the view the packet was delivered to? A shared member is
+ * encoded by the group that started it and keyframes on that group's GOP grid, so its keyframes are not part of
+ * the alignment this measurement is about - the alignment is between the members that start on one anchor. */
+static bool packet_encoder_shared_in_view(struct obs_encoder *encoder, struct obs_encoder_group *group)
+{
+	for (size_t i = 0; i < encoder->views.num; i++) {
+		if (encoder->views.array[i].group == group)
+			return encoder->views.array[i].inherited;
+	}
+	return false;
+}
+
 static void check_encoder_group_keyframe_alignment(obs_output_t *output, struct encoder_packet *packet)
 {
 	size_t idx = 0;
 	struct keyframe_group_data insert_data = {0};
 
-	if (!packet->keyframe || packet->type != OBS_ENCODER_VIDEO || !packet->encoder->encoder_group)
+	/* S2: the alignment is a property of the **consumer** reading the packet: a shared encoder delivers one
+	 * bitstream to several rendition sets, and each set's track count and GOP grid are its own. The view
+	 * comes in on the packet (stamped by send_packet); a packet delivered before views existed names the
+	 * encoder's own group, which is the rule this function always had. */
+	struct obs_encoder_group *group = packet->group ? packet->group : packet->encoder->encoder_group;
+
+	if (!packet->keyframe || packet->type != OBS_ENCODER_VIDEO || !group)
+		return;
+
+	if (packet_encoder_shared_in_view(packet->encoder, group))
 		return;
 
 	for (; idx < output->keyframe_group_tracking.num;) {
 		struct keyframe_group_data *data = &output->keyframe_group_tracking.array[idx];
 		if (data->pts > packet->pts)
 			break;
-		if (data->group_id != (uintptr_t)packet->encoder->encoder_group) {
+		if (data->group_id != (uintptr_t)group) {
 			idx += 1;
 			continue;
 		}
@@ -2150,13 +2187,13 @@ static void check_encoder_group_keyframe_alignment(obs_output_t *output, struct 
 		return;
 	}
 
-	insert_data.group_id = (uintptr_t)packet->encoder->encoder_group;
+	insert_data.group_id = (uintptr_t)group;
 	insert_data.pts = packet->pts;
 	insert_data.seen_on_track[packet->track_idx] = KEYFRAME_TRACK_STATUS_SEEN;
 
-	pthread_mutex_lock(&packet->encoder->encoder_group->mutex);
-	insert_data.required_tracks = packet->encoder->encoder_group->num_encoders_started;
-	pthread_mutex_unlock(&packet->encoder->encoder_group->mutex);
+	pthread_mutex_lock(&group->mutex);
+	insert_data.required_tracks = group->num_encoders_started;
+	pthread_mutex_unlock(&group->mutex);
 
 	da_insert(output->keyframe_group_tracking, idx, &insert_data);
 }
@@ -2383,7 +2420,13 @@ static inline void start_video_encoders(struct obs_output *output, encoded_callb
 {
 	for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++) {
 		if (output->video_encoders[i]) {
-			obs_encoder_start(output->video_encoders[i], encoded_callback, output);
+			/* S2: the encoder starts for **this output's view**, so a shared encoder's packets carry
+			 * the consumer's anchor to the muxer, and a joining output is registered as an inherited
+			 * member (the keyframe request in obs_encoder_start_internal is what makes it
+			 * decodable). An output that named no view passes its own NULL, and the encoder's own
+			 * group is then the view - the previous behaviour. */
+			obs_encoder_start2(output->video_encoders[i], output->encoder_group, encoded_callback,
+					   output);
 		}
 	}
 }

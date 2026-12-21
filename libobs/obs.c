@@ -273,6 +273,9 @@ static inline void calc_gpu_conversion_sizes(struct obs_core_video_mix *video)
 	}
 }
 
+/* Formats a GPU/texture encoder can consume directly as a shared texture (no per-frame
+ * conversion). Distinct from raw_gpu_conversion_supported() in obs-encoder.c, which lists the
+ * target formats CPU/raw encoders can receive via GPU readback. */
 static bool video_format_texture_supported(const enum video_format input_format)
 {
 	switch (input_format) {
@@ -304,17 +307,19 @@ static bool obs_init_gpu_conversion(struct obs_core_video_mix *video)
 		video->encoder_texture_format = info->format;
 
 	if (!video->conversion_needed) {
-		blog(LOG_INFO, "GPU conversion not available for format: %s", get_video_format_name(info->format));
+		blog(LOG_DEBUG, "Target %s: no GPU color conversion available; this mix falls back to CPU (swscale)",
+		     get_video_format_name(info->format));
 		video->gpu_conversion = false;
 		video->encoder_texture_format = VIDEO_FORMAT_NONE;
-		blog(LOG_INFO, "Encoder texture support not available");
 		return true;
 	}
 
 	if (video->encoder_texture_format != VIDEO_FORMAT_NONE)
-		blog(LOG_INFO, "%s texture support enabled", get_video_format_name(info->format));
+		blog(LOG_INFO, "Target %s: GPU-encoder shared-texture path available",
+		     get_video_format_name(info->format));
 	else
-		blog(LOG_INFO, "%s texture support not available", get_video_format_name(info->format));
+		blog(LOG_INFO, "Target %s: not shareable as a GPU texture; GPU encoders use the RGB conversion path",
+		     get_video_format_name(info->format));
 
 	video->convert_textures[0] = NULL;
 	video->convert_textures[1] = NULL;
@@ -1318,12 +1323,53 @@ static void obs_free_graphics(void)
 	}
 }
 
+/* The only writer of obs->audio.monitoring_duplicating_source, which is why the readers in
+ * obs-audio.c (should_silence_monitored_source, clear_audio_output_buf) read it lock-free: it is
+ * written on the audio thread and nowhere else. The reference the queued task carries arrives here
+ * as an ownership hand-over - the member holds exactly one, and the source this thread is done with
+ * is the one it replaces. */
 void set_monitoring_duplication_source(void *param)
 {
 	obs_source_t *src = param;
 	struct obs_core_audio *audio = &obs->audio;
 
+	if (audio->monitoring_duplicating_source == src) {
+		obs_source_release(src);
+		return;
+	}
+
+	/* Spoken, because "the card/session behaved oddly around monitoring" and "this source was
+	 * still the duplicating one when it went away" are one sentence apart in the log and a
+	 * silent detach would leave the fix unverifiable from a transcript (§9.14). */
+	if (!src)
+		blog(LOG_INFO, "Deduplication: detached the duplicating source '%s'",
+		     obs_source_get_name(audio->monitoring_duplicating_source));
+
+	obs_source_release(audio->monitoring_duplicating_source);
 	audio->monitoring_duplicating_source = src;
+}
+
+/* Detach the deduplication source and hand its reference back, ordered against the audio thread's
+ * per-frame walk: the store runs on that thread, so when this returns the walk can no longer reach
+ * the source and the reference is gone with it. Whoever drops the source's last reference has to
+ * call this first - the frontend does it in OBSBasic::ClearSceneData, beside the output channels,
+ * which is the other registry that hands a source to the audio path.
+ *
+ * Holding the reference past this point is what makes the difference between a late free and a
+ * dangling read: the source stays a live object while the audio thread can still name it, and dies
+ * where its own plugin expects it to die (deactivated, capture thread joined) rather than during
+ * obs_free_data(), which is where a source still held here was found crashing on 2026-12-11. */
+void obs_clear_monitoring_duplication(void)
+{
+	struct obs_core_audio *audio = &obs->audio;
+
+	/* Always dispatched, never tested here: the member is written only on the audio thread, so
+	 * deciding whether to queue from another thread is a read of a value that can move under it.
+	 * The setter drops the reference and says so when there was something to drop. */
+	if (audio->audio)
+		obs_queue_task(OBS_TASK_AUDIO, set_monitoring_duplication_source, NULL, true);
+	else
+		set_monitoring_duplication_source(NULL);
 }
 
 static void apply_monitoring_deduplication(void *ignored, calldata_t *cd)
@@ -1331,7 +1377,22 @@ static void apply_monitoring_deduplication(void *ignored, calldata_t *cd)
 	UNUSED_PARAMETER(ignored);
 	obs_source_t *src = calldata_ptr(cd, "source");
 
-	obs_queue_task(OBS_TASK_AUDIO, set_monitoring_duplication_source, src, false);
+	/* Take the reference here, on the thread that still holds the source alive, and hand the
+	 * owned pointer to the audio thread. Borrowing it across the queue left the member dangling
+	 * for however long the audio thread took to run the task, and the source's last reference can
+	 * - and did - go away in between: the per-frame walk in obs-audio.c then died reading it
+	 * (c0000005 in obs_source_valid, reached from obs_source_active in the inlined
+	 * should_silence_monitored_source, on the 'audio-io: audio thread', while the main thread sat
+	 * in OBSBasic::ClearSceneData -> obs_wait_for_destroy_queue with "Deduplication logic stopped."
+	 * as the last thing it had logged - crash report 2026-12-11 22-02-12, a quit of a session that
+	 * had never streamed). The same window opens mid-session for a person who deletes an 'Audio
+	 * Output Capture' source, or closes its scene collection, while it is the duplicating source.
+	 *
+	 * A source already marked for destruction returns null from obs_source_get_ref, which queues
+	 * the clear - the right answer for a source that is going away regardless. */
+	obs_source_t *owned = src ? obs_source_get_ref(src) : NULL;
+
+	obs_queue_task(OBS_TASK_AUDIO, set_monitoring_duplication_source, owned, false);
 }
 
 static void set_audio_thread(void *unused);
@@ -1384,6 +1445,14 @@ static void obs_free_audio(void)
 	struct obs_core_audio *audio = &obs->audio;
 	if (audio->audio)
 		audio_output_close(audio->audio);
+
+	/* audio_output_close above joins the audio thread, so this is the last point at which the
+	 * member can still be read: give back the reference the setter took. A normal quit drops it
+	 * much earlier, when the 'Audio Output Capture' source goes away and the clearing task runs;
+	 * arriving here with it set means nothing ever cleared it, which is the state that used to be
+	 * a dangling pointer rather than a late free. */
+	obs_source_release(audio->monitoring_duplicating_source);
+	audio->monitoring_duplicating_source = NULL;
 
 	deque_free(&audio->buffered_timestamps);
 	da_free(audio->render_order);
@@ -1999,17 +2068,42 @@ int obs_reset_video(struct obs_video_info *ovi)
 	const char *yuv_range = get_video_range_name(ovi->output_format, ovi->range);
 
 	blog(LOG_INFO, "---------------------------------");
+	/* The resolution, filter and fps lines stay at INFO: they are the reset block the canvas gates read
+	 * (§2a's N mode scores a canvas change on this block, and t58/t59/t87 regex 'base resolution:' to
+	 * 'fps:' across it). The format/YUV pair and the colour pair below moved to --verbose on the user's
+	 * call of 2026-12-20: at startup they are noise on a profile that changed nothing, and a verbose
+	 * session still carries them, where the AGENTS 9.14 witness for what the encode actually carries
+	 * survives. */
 	blog(LOG_INFO,
 	     "video settings reset:\n"
 	     "\tbase resolution:   %dx%d\n"
 	     "\toutput resolution: %dx%d\n"
 	     "\tdownscale filter:  %s\n"
-	     "\tfps:               %d/%d\n"
+	     "\tfps:               %d/%d",
+	     ovi->base_width, ovi->base_height, ovi->output_width, ovi->output_height, scale_type_name, ovi->fps_num,
+	     ovi->fps_den);
+	blog(LOG_DEBUG,
 	     "\tformat:            %s\n"
 	     "\tYUV mode:          %s%s%s",
-	     ovi->base_width, ovi->base_height, ovi->output_width, ovi->output_height, scale_type_name, ovi->fps_num,
-	     ovi->fps_den, get_video_format_name(ovi->output_format), yuv ? yuv_format : "None", yuv ? "/" : "",
+	     get_video_format_name(ovi->output_format), yuv ? yuv_format : "None", yuv ? "/" : "",
 	     yuv ? yuv_range : "");
+
+	/* The YUV mode line above is silent about the colour semantics whenever the master canvas is an
+	 * RGB family - and in this fork that is every canvas, because OBSBasic::ResetVideo pins the base
+	 * to RGBA16F so any encoder can down-convert from it. So the one line that carried the configured
+	 * colorspace and range printed "None", and a user who set [Video] ColorRange=Full could not tell
+	 * from the log whether OBS had honoured it or quietly encoded limited-range data. Name the pair on
+	 * its own, whatever the format, and print the raw enum beside it: VIDEO_RANGE_DEFAULT resolves to
+	 * Partial for a YUV target, so "Partial" alone cannot tell "the user chose Partial" from "nobody
+	 * decided" - and those two are different bugs (AGENTS 9.14: a session has to be readable from its
+	 * log, and a request that cannot be honoured has to be spoken) - --verbose only since the user's call
+	 * of 2026-12-20: startup noise on a profile that changed nothing, and a verbose session still carries
+	 * the pair. */
+	blog(LOG_DEBUG,
+	     "\tcolorspace:        %s (%d)\n"
+	     "\trange:             %s (%d)",
+	     get_video_colorspace_name(ovi->colorspace), (int)ovi->colorspace,
+	     get_video_range_name(ovi->output_format, ovi->range), (int)ovi->range);
 
 	source_profiler_reset_video(ovi);
 
@@ -3680,13 +3774,17 @@ bool obs_video_active(void)
 bool obs_nv12_tex_active(void)
 {
 	struct obs_core_video_mix *video = obs->data.main_canvas->mix;
+	if (!video)
+		return false;
 	return video->encoder_texture_format == VIDEO_FORMAT_NV12;
 }
 
 bool obs_p010_tex_active(void)
 {
 	struct obs_core_video_mix *video = obs->data.main_canvas->mix;
-	return video->encoder_texture_format == VIDEO_FORMAT_NV12;
+	if (!video)
+		return false;
+	return video->encoder_texture_format == VIDEO_FORMAT_P010;
 }
 
 /* ------------------------------------------------------------------------- */

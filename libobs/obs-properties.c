@@ -1249,7 +1249,12 @@ double obs_property_list_item_float(obs_property_t *p, size_t idx)
 bool obs_property_list_item_bool(obs_property_t *p, size_t idx)
 {
 	struct list_data *data = get_list_fmt_data(p, OBS_COMBO_FORMAT_BOOL);
-	return (data && idx < data->items.num) ? data->items.array[idx].d : false;
+	/* .b, not .d: obs_property_list_add_bool()/obs_property_list_insert_bool() store a bool through
+	 * insert_item()/add_item(), which writes item.b for OBS_COMBO_FORMAT_BOOL. Reading the double member
+	 * of the union puns the stored bytes (the value only survived by the luck of a subnormal double), and
+	 * the double-to-bool conversion on the return is MSVC's C4244, which the current toolset reports and
+	 * which the CI's warnings-as-errors turns into a build failure of libobs. */
+	return (data && idx < data->items.num) ? data->items.array[idx].b : false;
 }
 
 enum obs_editable_list_type obs_property_editable_list_type(obs_property_t *p)
