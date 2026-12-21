@@ -376,7 +376,13 @@ config_t *obs_frontend_get_user_config(void)
 
 config_t *obs_frontend_get_global_config(void)
 {
-	blog(LOG_WARNING,
+	/* DEBUG, not WARNING, since the user's call of 2026-12-20: the one caller left on this accessor is
+	 * upstream obs-websocket (the submodule pins tag 5.6.2, whose MigrateGlobalConfigData still calls
+	 * it), so the notice printed on every session of every box that carries the plugin - noise for a
+	 * migration the plugin's own release has to make, and a fork patch in the submodule cannot be
+	 * carried (its remote is upstream). The notice survives under --verbose, where a developer looking
+	 * for it will find it. */
+	blog(LOG_DEBUG,
 	     "DEPRECATION: obs_frontend_get_global_config is deprecated. Read from global or user configuration explicitly instead.");
 	return !!callbacks_valid() ? c->obs_frontend_get_app_config() : nullptr;
 }

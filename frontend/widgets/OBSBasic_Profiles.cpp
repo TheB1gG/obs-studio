@@ -20,7 +20,6 @@
 #ifdef YOUTUBE_ENABLED
 #include <docks/YouTubeAppDock.hpp>
 #endif
-#include <wizards/AutoConfig.hpp>
 
 #include <qt-wrappers.hpp>
 
@@ -67,23 +66,14 @@ void updateSortedProfiles(const OBSProfileCache &profiles)
 
 // MARK: - Main Profile Management Functions
 
-void OBSBasic::SetupNewProfile(const std::string &profileName, bool useWizard)
+void OBSBasic::SetupNewProfile(const std::string &profileName)
 {
 	const OBSProfile &newProfile = CreateProfile(profileName);
-
-	config_set_bool(App()->GetUserConfig(), "Basic", "ConfigOnNewProfile", useWizard);
 
 	ActivateProfile(newProfile, true);
 
 	blog(LOG_INFO, "Created profile '%s' (clean, %s)", newProfile.name.c_str(), newProfile.directoryName.c_str());
 	blog(LOG_INFO, "------------------------------------------------");
-
-	if (useWizard) {
-		AutoConfig wizard(this);
-		wizard.setModal(true);
-		wizard.show();
-		wizard.exec();
-	}
 }
 
 void OBSBasic::SetupDuplicateProfile(const std::string &profileName)
@@ -416,8 +406,6 @@ std::optional<OBSProfile> OBSBasic::GetProfileByDirectoryName(const std::string 
 
 void OBSBasic::on_actionNewProfile_triggered()
 {
-	bool useProfileWizard = config_get_bool(App()->GetUserConfig(), "Basic", "ConfigOnNewProfile");
-
 	const OBSPromptCallback profilePromptCallback = [this](const OBSPromptResult &result) {
 		if (GetProfileByName(result.promptValue)) {
 			return false;
@@ -426,8 +414,7 @@ void OBSBasic::on_actionNewProfile_triggered()
 		return true;
 	};
 
-	const OBSPromptRequest request{Str("AddProfile.Title"),          Str("AddProfile.Text"), "", true,
-				       Str("AddProfile.WizardCheckbox"), useProfileWizard};
+	const OBSPromptRequest request{Str("AddProfile.Title"), Str("AddProfile.Text"), "", false};
 
 	OBSPromptResult result = PromptForName(request, profilePromptCallback);
 
@@ -436,7 +423,7 @@ void OBSBasic::on_actionNewProfile_triggered()
 	}
 
 	try {
-		SetupNewProfile(result.promptValue, result.optionValue);
+		SetupNewProfile(result.promptValue);
 	} catch (const std::invalid_argument &error) {
 		blog(LOG_ERROR, "%s", error.what());
 	} catch (const std::logic_error &error) {
@@ -546,6 +533,53 @@ void OBSBasic::on_actionRemoveProfile_triggered(bool skipConfirmation)
 	blog(LOG_INFO, "------------------------------------------------");
 }
 
+/* The profile's data files beyond the four the copy list names outright: the per-destination service and video-track
+ * files (service_<id>.json / stream_<id>.json), the provider documents a card fetched (provider_<id>.json), the
+ * encoder definition pool (encoders.json) and every recording reference (recording_encoder.json and the
+ * recording_<id>_encoder.json family). The ids come from user-chosen names, so import, export and duplication have to
+ * enumerate the profile directory instead of trusting a fixed list.
+ *
+ * A file this list forgets fails silently: the copy simply lacks it, every def reference then resolves to nothing on
+ * the new profile, the recording cards fall back to the legacy encoder and the cards lose their ladder overrides -
+ * with no error anywhere. That is why the pool and the recording refs belong here even though neither is a
+ * per-destination file (§9.1: a value whose only home is a file nothing copies is not a setting). */
+static std::vector<std::string> profileDataFileNames(const std::filesystem::path &profileDir)
+{
+	std::vector<std::string> names;
+
+	std::error_code ec;
+	if (!std::filesystem::is_directory(profileDir, ec))
+		return names;
+
+	try {
+		for (const auto &entry : std::filesystem::directory_iterator(profileDir)) {
+			if (!entry.is_regular_file())
+				continue;
+
+			const std::string fileName = entry.path().filename().u8string();
+			const std::string_view name{fileName};
+			if (name == "encoders.json") {
+				names.push_back(fileName);
+				continue;
+			}
+			if (name.size() < 5)
+				continue;
+			const std::string_view suffix = name.substr(name.size() - 5);
+			if (suffix != ".json")
+				continue;
+			const bool prefixed = (name.substr(0, 8) == "service_" || name.substr(0, 7) == "stream_" ||
+					       name.substr(0, 9) == "provider_" || name.substr(0, 10) == "recording_");
+			if (prefixed)
+				names.push_back(fileName);
+		}
+	} catch (const std::filesystem::filesystem_error &error) {
+		blog(LOG_WARNING, "Failed to enumerate the profile directory '%s':\n%s", profileDir.u8string().c_str(),
+		     error.what());
+	}
+
+	return names;
+}
+
 void OBSBasic::on_actionImportProfile_triggered()
 {
 	const QString home = QDir::homePath();
@@ -579,12 +613,14 @@ void OBSBasic::on_actionImportProfile_triggered()
 			return;
 		}
 
-		const std::array<std::pair<std::string, bool>, 4> profileFiles{{
+		std::vector<std::pair<std::string, bool>> profileFiles{
 			{"basic.ini", true},
 			{"service.json", false},
 			{"streamEncoder.json", false},
 			{"recordEncoder.json", false},
-		}};
+		};
+		for (const auto &dataFile : profileDataFileNames(sourcePath))
+			profileFiles.emplace_back(dataFile, false);
 
 		for (auto &[file, isMandatory] : profileFiles) {
 			const std::filesystem::path sourceFile = sourcePath / std::filesystem::u8path(file);
@@ -622,8 +658,13 @@ void OBSBasic::on_actionExportProfile_triggered()
 
 	const QString destinationDirectory = SelectDirectory(this, QTStr("Basic.MainMenu.Profile.Export"), home);
 
-	const std::array<std::string, 4> profileFiles{"basic.ini", "service.json", "streamEncoder.json",
-						      "recordEncoder.json"};
+	/* The four fixed files, spelled here and again in the duplicate path below: two lists, which is exactly how a
+	 * file came to be missing from both. profileDataFileNames() supplies everything else, so a new per-id or pooled
+	 * data file joins both paths from one place - a new FIXED-name file has to be added twice until these two
+	 * lists become one. */
+	std::vector<std::string> profileFiles{"basic.ini", "service.json", "streamEncoder.json", "recordEncoder.json"};
+	for (const auto &dataFile : profileDataFileNames(currentProfile.path))
+		profileFiles.push_back(dataFile);
 
 	if (!destinationDirectory.isEmpty() && !destinationDirectory.isNull()) {
 		const std::filesystem::path sourcePath = currentProfile.path;
@@ -698,6 +739,15 @@ void OBSBasic::ActivateProfile(const OBSProfile &profile, bool reset)
 
 	InitBasicConfigDefaults();
 
+	LoadStreamingDestinations();
+
+	/* The main-controls pair reports a state the profile authors, and construction is not a transition
+	 * (AGENTS 9.19): loading the model emits no signal, so a pair that is only written by a press and by a
+	 * start/stop would sit unpressed through the whole time a person decides what to press - and on a profile
+	 * switch it would keep describing the session the profile they left. Written here, where the picture it
+	 * shows can actually have changed under them. */
+	RefreshConfigOverrideControls();
+
 	if (reset) {
 		UpdateProfileEncoders();
 		ResetProfileData();
@@ -731,10 +781,226 @@ void OBSBasic::ActivateProfile(const OBSProfile &profile, bool reset)
 	}
 }
 
+/* What still names a destination id is not all on disk. A destination whose connection is up is a live
+ * reference to its own id, and handing that name to a new card would let the session's runtime entries - and
+ * the encoder leases behind them - resolve to an unrelated destination (Q22). The storage layer cannot see the
+ * runtime, so the frontend answers for it, and this is the one owner of that answer: the model that runs a
+ * session is given it before Load() (which prunes the retired list and asks the question while it does), and
+ * again after the settings page publishes its staged copy - the publish copies the dialog's probe along with
+ * the data, and a probe that points into a closed dialog is a dangling call, not a check. */
+void OBSBasic::InstallDestinationIdProbe()
+{
+	streamingDestinations.setExternalIdHolderProbe([this](std::string_view id, std::vector<std::string> &out) {
+		for (const StreamDestinationRuntime &runtime : streamRuntimes) {
+			if (runtime.id == id && runtime.isRunning())
+				out.push_back("its connection, which this session still has up");
+		}
+	});
+}
+
+void OBSBasic::LoadStreamingDestinations()
+{
+	const OBSProfile &profile = GetCurrentProfile();
+
+	/* Which profile the destination model really came from - the name, the directory it resolved to, the
+	 * file that was opened, and the raw list key the storage layer read. Five review sessions on 2026-12-13
+	 * judged one user's card while the model held another profile's four, and no other line in the log can
+	 * tell the two apart: every destination line quotes a *name*, and a name that exists in several profiles
+	 * proves nothing (AGENTS 9.10: prove the identity from the object the state lives in, never from the
+	 * argument passed on the command line). */
+	/* Under --verbose only (the user's call of 2026-12-20: this line on every profile load was noise in a
+	 * session that changed nothing). The AGENTS 9.21 identity check - name vs directory vs the file that was
+	 * opened - still reads it there, and that is the only witness left for a launch that loads the wrong
+	 * profile; a normal session no longer quotes it. */
+	blog(LOG_DEBUG,
+	     "streaming destinations: loading the model of profile '%s' (dir '%s') from %s - [Streaming]"
+	     " Destinations='%s'",
+	     profile.name.c_str(), profile.directoryName.c_str(), profile.profileFile.u8string().c_str(),
+	     config_get_string(activeConfiguration, "Streaming", "Destinations"));
+
+	InstallDestinationIdProbe();
+
+	streamingDestinations.Load(activeConfiguration, profile.path);
+	/* The developer switch the advanced audio page has always had, handed to the model: it decides
+	 * whether a hand-typed endpoint may state a VOD copy of a mix on its card. global.ini is the app's
+	 * file to read - the storage layer is not given the config object (AGENTS 9.1). */
+	streamingDestinations.setVodTrackForCustomServer(
+		StreamingDestinations::vodTrackSwitchEnabled(activeConfiguration), activeConfiguration);
+
+	/* The single-service layout is imported into a destination list whenever the profile has none: the
+	 * destination engine is the only streaming path now, so an old or fresh profile has to end up with its
+	 * one service represented as one destination instead of needing an opt-in. importLegacyLayout() only
+	 * acts when the list is empty and a legacy service.json exists, so this is a no-op on every later load. */
+	if (streamingDestinations.importLegacyLayout())
+		activeConfiguration.SaveSafe("tmp");
+
+	/* The loader also prunes the retired-id list, and may have swept the [Stream-<id>] section a previous
+	 * session's delete could not remove. Both live in the profile config until it is written, so this is the
+	 * cue that makes the sweep real: the gate for a sweep is the file on disk, never the in-memory config
+	 * (§9.5). The key has to be restated before the write - config_set_string is what moves the pruned list
+	 * out of retired_ and into the config object, and Save() is not on this path (nothing was applied), so
+	 * without this line the released id returns in memory and [Streaming] Retired= keeps naming it on every
+	 * later launch (measured 2026-12-19: the section left basic.ini, `Retired=twitch_2` stayed). */
+	if (streamingDestinations.sweptRetiredState()) {
+		streamingDestinations.writeRetiredListToProfile();
+		activeConfiguration.SaveSafe("tmp");
+	}
+
+	RefreshStreamRuntimes();
+}
+
+/* Build the runtime mirror of the destination list, keeping whatever is already running attached to the
+ * destination it belongs to: the settings dialog can rewrite the list while a destination is up, and the
+ * live state must not be lost by that. */
+void OBSBasic::RefreshStreamRuntimes()
+{
+	/* A destination that leaves the list takes its multitrack-video session down with it - stopped first,
+	 * because destroying a live session would leave its output running until obs_free_data(). Entries that
+	 * are kept carry their session over below and must not be touched. */
+	for (auto &previous : streamRuntimes) {
+		bool kept = false;
+		for (const auto &dest : streamingDestinations.destinations()) {
+			if (dest.id == previous.id) {
+				kept = true;
+				break;
+			}
+		}
+		if (!kept && previous.multitrackActive && previous.multitrackSession) {
+			previous.multitrackSession->StopStreaming();
+			previous.multitrackActive = false;
+		}
+	}
+
+	std::vector<StreamDestinationRuntime> next;
+
+	for (const auto &dest : streamingDestinations.destinations()) {
+		StreamDestinationRuntime runtime;
+		runtime.id = dest.id;
+		runtime.name = dest.name;
+		runtime.enabled = dest.enabled;
+
+		for (auto &previous : streamRuntimes) {
+			if (previous.id != dest.id)
+				continue;
+			runtime.state = previous.state;
+			runtime.reconnectAttempt = previous.reconnectAttempt;
+			runtime.service = previous.service;
+			runtime.output = previous.output;
+			runtime.encoderGroupId = previous.encoderGroupId;
+			/* E6: the multitrack-video session belongs to the destination, so a rebuild of the
+			 * list - the settings dialog committing while a session is up must not drop it. The
+			 * "the prepare phase has answered for it" flag belongs to it in the same way: an
+			 * answered destination must not be asked again by the next restart of its connection,
+			 * and a destination that was never asked must keep that fact through the rebuild. */
+			runtime.multitrackSession = std::move(previous.multitrackSession);
+			runtime.multitrackActive = previous.multitrackActive;
+			runtime.multitrackPrepared = previous.multitrackPrepared;
+			/* J1: the cached ladder document belongs to the destination beside the flag that says
+			 * its provider was asked - a rebuild of the list (a settings commit while a session is
+			 * up) that dropped it would send the next restart of a stopped connection to the
+			 * provider a second time, which is the thing the flag exists to prevent. */
+			runtime.multitrackDocumentJson = std::move(previous.multitrackDocumentJson);
+			break;
+		}
+
+		next.push_back(std::move(runtime));
+	}
+
+	if (next.empty()) {
+		/* No destination list yet: represent the one stream the engine actually runs, so the
+		 * "n of N up" counters and the log lines stay truthful during the transition. */
+		StreamDestinationRuntime legacy;
+		legacy.name = "stream";
+		if (!streamRuntimes.empty()) {
+			legacy.state = streamRuntimes.front().state;
+			legacy.reconnectAttempt = streamRuntimes.front().reconnectAttempt;
+			legacy.service = streamRuntimes.front().service;
+			legacy.output = streamRuntimes.front().output;
+		}
+		next.push_back(std::move(legacy));
+	}
+
+	streamRuntimes.swap(next);
+
+	/* R3: the profile-service dependents (the frontend API, OAuth, the YouTube dock) resolve to the
+	 * first enabled destination. Say so at the moment the list is built - the mapping is visible, not
+	 * folklore about which card is first. */
+	for (const auto &dest : streamingDestinations.destinations()) {
+		if (!dest.enabled)
+			continue;
+		blog(LOG_INFO, "profile-service dependents resolve to destination '%s' (id %s)", dest.name.c_str(),
+		     dest.id.c_str());
+		break;
+	}
+}
+
+StreamDestinationRuntime *OBSBasic::CurrentRuntime()
+{
+	for (auto &runtime : streamRuntimes) {
+		if (runtime.isRunning())
+			return &runtime;
+	}
+
+	for (auto &runtime : streamRuntimes) {
+		if (runtime.enabled)
+			return &runtime;
+	}
+
+	return streamRuntimes.empty() ? nullptr : &streamRuntimes.front();
+}
+
+StreamDestinationRuntime *OBSBasic::PrimaryRuntime()
+{
+	for (auto &runtime : streamRuntimes) {
+		if (runtime.enabled)
+			return &runtime;
+	}
+
+	return streamRuntimes.empty() ? nullptr : &streamRuntimes.front();
+}
+
+StreamDestinationRuntime *OBSBasic::RuntimeForId(std::string_view id)
+{
+	for (auto &runtime : streamRuntimes) {
+		if (runtime.id == id)
+			return &runtime;
+	}
+	return nullptr;
+}
+
+size_t OBSBasic::LiveDestinationCount() const
+{
+	size_t count = 0;
+	for (const auto &runtime : streamRuntimes) {
+		if (runtime.isLive())
+			count++;
+	}
+	return count;
+}
+
+size_t OBSBasic::EnabledDestinationCount() const
+{
+	size_t count = 0;
+	for (const auto &runtime : streamRuntimes) {
+		if (runtime.enabled)
+			count++;
+	}
+	return count;
+}
+
+size_t OBSBasic::RunningDestinationCount() const
+{
+	size_t count = 0;
+	for (const auto &runtime : streamRuntimes) {
+		if (runtime.isRunning())
+			count++;
+	}
+	return count;
+}
+
 void OBSBasic::UpdateProfileEncoders()
 {
 	InitBasicConfigDefaults2();
-	CheckForSimpleModeX264Fallback();
 }
 
 void OBSBasic::ResetProfileData()
@@ -780,127 +1046,4 @@ std::vector<std::string> OBSBasic::GetRestartRequirements(const ConfigFile &conf
 	}
 
 	return result;
-}
-
-void OBSBasic::CheckForSimpleModeX264Fallback()
-{
-	const char *curStreamEncoder = config_get_string(activeConfiguration, "SimpleOutput", "StreamEncoder");
-	const char *curRecEncoder = config_get_string(activeConfiguration, "SimpleOutput", "RecEncoder");
-	bool qsv_supported = false;
-	bool qsv_av1_supported = false;
-	bool amd_supported = false;
-	bool nve_supported = false;
-#ifdef ENABLE_HEVC
-	bool amd_hevc_supported = false;
-	bool nve_hevc_supported = false;
-	bool apple_hevc_supported = false;
-#endif
-	bool amd_av1_supported = false;
-	bool apple_supported = false;
-	bool changed = false;
-	size_t idx = 0;
-	const char *id;
-
-	while (obs_enum_encoder_types(idx++, &id)) {
-		if (strcmp(id, "h264_texture_amf") == 0)
-			amd_supported = true;
-		else if (strcmp(id, "obs_qsv11") == 0)
-			qsv_supported = true;
-		else if (strcmp(id, "obs_qsv11_av1") == 0)
-			qsv_av1_supported = true;
-		else if (strcmp(id, "ffmpeg_nvenc") == 0)
-			nve_supported = true;
-#ifdef ENABLE_HEVC
-		else if (strcmp(id, "h265_texture_amf") == 0)
-			amd_hevc_supported = true;
-		else if (strcmp(id, "ffmpeg_hevc_nvenc") == 0)
-			nve_hevc_supported = true;
-#endif
-		else if (strcmp(id, "av1_texture_amf") == 0)
-			amd_av1_supported = true;
-		else if (strcmp(id, "com.apple.videotoolbox.videoencoder.ave.avc") == 0)
-			apple_supported = true;
-#ifdef ENABLE_HEVC
-		else if (strcmp(id, "com.apple.videotoolbox.videoencoder.ave.hevc") == 0)
-			apple_hevc_supported = true;
-#endif
-	}
-
-	auto CheckEncoder = [&](const char *&name) {
-		if (strcmp(name, SIMPLE_ENCODER_QSV) == 0) {
-			if (!qsv_supported) {
-				changed = true;
-				name = SIMPLE_ENCODER_X264;
-				return false;
-			}
-		} else if (strcmp(name, SIMPLE_ENCODER_QSV_AV1) == 0) {
-			if (!qsv_av1_supported) {
-				changed = true;
-				name = SIMPLE_ENCODER_X264;
-				return false;
-			}
-		} else if (strcmp(name, SIMPLE_ENCODER_NVENC) == 0) {
-			if (!nve_supported) {
-				changed = true;
-				name = SIMPLE_ENCODER_X264;
-				return false;
-			}
-		} else if (strcmp(name, SIMPLE_ENCODER_NVENC_AV1) == 0) {
-			if (!nve_supported) {
-				changed = true;
-				name = SIMPLE_ENCODER_X264;
-				return false;
-			}
-#ifdef ENABLE_HEVC
-		} else if (strcmp(name, SIMPLE_ENCODER_AMD_HEVC) == 0) {
-			if (!amd_hevc_supported) {
-				changed = true;
-				name = SIMPLE_ENCODER_X264;
-				return false;
-			}
-		} else if (strcmp(name, SIMPLE_ENCODER_NVENC_HEVC) == 0) {
-			if (!nve_hevc_supported) {
-				changed = true;
-				name = SIMPLE_ENCODER_X264;
-				return false;
-			}
-#endif
-		} else if (strcmp(name, SIMPLE_ENCODER_AMD) == 0) {
-			if (!amd_supported) {
-				changed = true;
-				name = SIMPLE_ENCODER_X264;
-				return false;
-			}
-		} else if (strcmp(name, SIMPLE_ENCODER_AMD_AV1) == 0) {
-			if (!amd_av1_supported) {
-				changed = true;
-				name = SIMPLE_ENCODER_X264;
-				return false;
-			}
-		} else if (strcmp(name, SIMPLE_ENCODER_APPLE_H264) == 0) {
-			if (!apple_supported) {
-				changed = true;
-				name = SIMPLE_ENCODER_X264;
-				return false;
-			}
-#ifdef ENABLE_HEVC
-		} else if (strcmp(name, SIMPLE_ENCODER_APPLE_HEVC) == 0) {
-			if (!apple_hevc_supported) {
-				changed = true;
-				name = SIMPLE_ENCODER_X264;
-				return false;
-			}
-#endif
-		}
-
-		return true;
-	};
-
-	if (!CheckEncoder(curStreamEncoder))
-		config_set_string(activeConfiguration, "SimpleOutput", "StreamEncoder", curStreamEncoder);
-	if (!CheckEncoder(curRecEncoder))
-		config_set_string(activeConfiguration, "SimpleOutput", "RecEncoder", curRecEncoder);
-	if (changed) {
-		activeConfiguration.SaveSafe("tmp");
-	}
 }

@@ -29,14 +29,11 @@
 
 void OBSBasic::on_actionShow_Recordings_triggered()
 {
-	const char *mode = config_get_string(activeConfiguration, "Output", "Mode");
 	const char *type = config_get_string(activeConfiguration, "AdvOut", "RecType");
 	const char *adv_path = strcmp(type, "Standard")
 				       ? config_get_string(activeConfiguration, "AdvOut", "FFFilePath")
 				       : config_get_string(activeConfiguration, "AdvOut", "RecFilePath");
-	const char *path = strcmp(mode, "Advanced") ? config_get_string(activeConfiguration, "SimpleOutput", "FilePath")
-						    : adv_path;
-	QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+	QDesktopServices::openUrl(QUrl::fromLocalFile(adv_path));
 }
 
 #define RECORDING_START "==== Recording Start ==============================================="
@@ -53,23 +50,9 @@ void OBSBasic::AutoRemux(QString input, bool no_show)
 	if (!autoRemux)
 		return;
 
-	bool isSimpleMode = false;
-
-	const char *mode = config_get_string(config, "Output", "Mode");
-	if (!mode) {
-		isSimpleMode = true;
-	} else {
-		isSimpleMode = strcmp(mode, "Simple") == 0;
-	}
-
-	if (!isSimpleMode) {
-		const char *recType = config_get_string(config, "AdvOut", "RecType");
-
-		bool ffmpegOutput = astrcmpi(recType, "FFmpeg") == 0;
-
-		if (ffmpegOutput)
-			return;
-	}
+	const char *recType = config_get_string(config, "AdvOut", "RecType");
+	if (astrcmpi(recType, "FFmpeg") == 0)
+		return;
 
 	if (input.isEmpty())
 		return;
@@ -89,7 +72,7 @@ void OBSBasic::AutoRemux(QString input, bool no_show)
 
 	const obs_encoder_t *videoEncoder = obs_output_get_video_encoder(outputHandler->fileOutput);
 	const char *vCodecName = obs_encoder_get_codec(videoEncoder);
-	const char *format = config_get_string(config, isSimpleMode ? "SimpleOutput" : "AdvOut", "RecFormat2");
+	const char *format = config_get_string(config, "AdvOut", "RecFormat2");
 
 	/* Retain original container for fMP4/fMOV */
 	if (strncmp(format, "fragmented", 10) == 0) {
@@ -108,10 +91,30 @@ void OBSBasic::AutoRemux(QString input, bool no_show)
 
 void OBSBasic::StartRecording()
 {
-	if (outputHandler->RecordingActive())
+	if (outputHandler->RecordingActive()) {
+		/* Same window as the streaming start: the recorder from the previous cycle has not finished
+		 * winding down, and a Start click in that window is dropped without a trace. */
+		blog(LOG_INFO, "start recording refused: the previous recording is still winding down");
 		return;
+	}
 	if (disableOutputsRef)
 		return;
+
+	/* The profile's recorder is a card like any other now (B25), and a card carries the switch the
+	 * extras have always had: [Recording-1] Enabled. "Off" means the Record button has nothing it is
+	 * allowed to start, and the refusal is spoken rather than silent (§9.14) - a button that does
+	 * nothing when pressed teaches a person that the tick box is decorative. The other recordings are
+	 * deliberately not started in its place: every home of a recording session - the status bar, the
+	 * elapsed title, the frontend API's "the recording output", the auto-remux of the finished file -
+	 * hangs off this one output, so a session of nothing but extras is engine work, not a check box. */
+	if (auto recConfig = Config(); config_has_user_value(recConfig, "Recording-1", "Enabled") &&
+				       !config_get_bool(recConfig, "Recording-1", "Enabled")) {
+		blog(LOG_INFO,
+		     "start recording refused: the profile's recorder is switched off on the Recordings page");
+		OBSMessageBox::information(this, QTStr("Basic.Main.StartRecording.Disabled.Title"),
+					   QTStr("Basic.Main.StartRecording.Disabled.Text"));
+		return;
+	}
 
 	if (!OutputPathValid()) {
 		OutputPathInvalidMessage();
@@ -121,6 +124,61 @@ void OBSBasic::StartRecording()
 	if (!IsFFmpegOutputToURL() && LowDiskSpace()) {
 		DiskSpaceMessage();
 		return;
+	}
+
+	/* A recorder whose reference the profile cannot honour is refused here, on the surface the person is
+ * standing at, in the words that surface has. The handler carries the facts (AdvancedOutput's
+ * constructor runs inside a Qt slot, so it must not throw); this renders one translated sentence that
+ * names the recording by the name the Recordings page shows and the track by its position on the wire.
+ * What it does not print is the pool's 32-hex key or a file name - nobody can read those at the window,
+ * and the first version of this dialog printed exactly that ("some encoder def is referenced and then a
+ * ID but as used I have no idea what that ID is telling me", 2026-12-05). The log keeps both, where a
+ * key can be looked up (AGENTS 9.11), and the sentence says which page fixes it (AGENTS 9.14). */
+	if (outputHandler) {
+		const RecordingRefusal refusal = outputHandler->RecordingRefusalInfo();
+		if (refusal) {
+			QString card = QString::fromStdString(refusal.cardName);
+			if (card.isEmpty())
+				card = QTStr("Basic.Settings.Output.Recordings.Name.Default")
+					       .arg(QString::fromStdString(refusal.cardId));
+			const QString track = refusal.audioTrack ? QTStr("Basic.Main.StartRecording.Refused.AudioTrack")
+									   .arg(int(refusal.trackIndex + 1))
+								 : QTStr("Basic.Main.StartRecording.Refused.VideoTrack")
+									   .arg(int(refusal.trackIndex + 1));
+			const QString encoder = QString::fromStdString(refusal.defLabel.empty() ? refusal.encoderType
+												: refusal.defLabel);
+			/* Each sentence carries exactly the place-markers it needs, and this switch is the
+			 * one place that knows how many: handing three arguments to a two-marker string made
+			 * Qt substitute nothing and log "QString::arg: 1 argument(s) missing in '%1' cannot
+			 * start: its %2 is set to use an encoder…" beside the dialog (measured 2026-12-05,
+			 * in the very session whose wording this round is about - three of the four
+			 * sentences carried fewer markers than the old single call passed arguments). */
+			const char *key = "Basic.Main.StartRecording.Refused.MissingDef";
+			QString text;
+			switch (refusal.reason) {
+			case RecordingRefusal::Reason::RefsUnreadable:
+				key = "Basic.Main.StartRecording.Refused.ReferenceUnreadable";
+				text = QTStr(key).arg(card);
+				break;
+			case RecordingRefusal::Reason::PoolUnreadable:
+				key = "Basic.Main.StartRecording.Refused.PoolUnreadable";
+				text = QTStr(key).arg(card);
+				break;
+			case RecordingRefusal::Reason::EncoderCreateFailed:
+				key = "Basic.Main.StartRecording.Refused.EncoderCreateFailed";
+				text = QTStr(key).arg(card, track, encoder);
+				break;
+			case RecordingRefusal::Reason::MissingDef:
+			case RecordingRefusal::Reason::None:
+				text = QTStr(key).arg(card, track);
+				break;
+			}
+			blog(LOG_ERROR, "start recording refused: recording '%s' (%s)", card.toUtf8().constData(), key);
+			OBSMessageBox::information(this, QTStr("Basic.Main.StartRecording.Refused.Title"),
+						   text + QStringLiteral("\n\n") +
+							   QTStr("Basic.Main.StartRecording.Refused.LogHint"));
+			return;
+		}
 	}
 
 	OnEvent(OBS_FRONTEND_EVENT_RECORDING_STARTING);
@@ -280,6 +338,7 @@ void OBSBasic::PauseRecording()
 
 	if (obs_output_pause(output, true)) {
 		os_atomic_set_bool(&recording_paused, true);
+		outputHandler->NoteRecordingPauseToggled(true);
 
 		emit RecordingPaused();
 
@@ -313,6 +372,7 @@ void OBSBasic::UnpauseRecording()
 
 	if (obs_output_pause(output, false)) {
 		os_atomic_set_bool(&recording_paused, false);
+		outputHandler->NoteRecordingPauseToggled(false);
 
 		emit RecordingUnpaused();
 
@@ -349,25 +409,29 @@ void OBSBasic::RecordPauseToggled()
 
 void OBSBasic::UpdateIsRecordingPausable()
 {
-	const char *mode = config_get_string(activeConfiguration, "Output", "Mode");
-	bool adv = astrcmpi(mode, "Advanced") == 0;
+	const char *recType = config_get_string(activeConfiguration, "AdvOut", "RecType");
 	bool shared = true;
 
-	if (adv) {
-		const char *recType = config_get_string(activeConfiguration, "AdvOut", "RecType");
-
-		if (astrcmpi(recType, "FFmpeg") == 0) {
-			shared = config_get_bool(activeConfiguration, "AdvOut", "FFOutputToFile");
-		} else {
-			const char *recordEncoder = config_get_string(activeConfiguration, "AdvOut", "RecEncoder");
-			shared = astrcmpi(recordEncoder, "none") == 0;
-		}
+	if (astrcmpi(recType, "FFmpeg") == 0) {
+		shared = config_get_bool(activeConfiguration, "AdvOut", "FFOutputToFile");
 	} else {
-		const char *quality = config_get_string(activeConfiguration, "SimpleOutput", "RecQuality");
-		shared = strcmp(quality, "Stream") == 0;
+		/* Ask the engine's question, not the retired key's. The recorder encodes on something of its own
+		 * when the primary card names a definition OR when [AdvOut] RecEncoder still names a codec, which is
+		 * what StreamingDestinations::profileRecorderHasOwnEncoder answers in AdvancedOutput's own order.
+		 * Reading the key alone stopped working with the sweep of 2026-12-04: the migrated profile's recorder
+		 * has a definition and no key, so this fell to the registered "none" default and greyed Pause
+		 * Recording out on a file no other output writes (§9.14). */
+		shared = !Destinations().profileRecorderHasOwnEncoder();
 	}
 
 	isRecordingPausable = !shared;
+
+	/* Spoken, because the Pause control's enabled state is the only thing the user sees of this decision, and a
+	 * wrong answer reads as a broken button rather than as a model question (§9.14; the shape of the 2026-12-04
+	 * report, where a retired key was left with a live reader). Name which answer it is and what it rests on. */
+	blog(LOG_INFO, "recording: pause %s (%s)", isRecordingPausable ? "enabled" : "disabled",
+	     shared ? "the file shares an encoder or an output with something else"
+		    : "the recorder encodes on an object only it uses");
 }
 
 #define MBYTE (1024ULL * 1024ULL)

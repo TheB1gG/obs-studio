@@ -902,6 +902,22 @@ void OBSBasic::Save(SceneCollection &collection)
 	QString layoutJson = ui->scenes->SaveLayout();
 	obs_data_set_string(saveData, "scene_layout", layoutJson.toUtf8().constData());
 
+	/* The grid's view and the scenes it holds. They belong to the **collection** and not to the profile or the
+	 * global config for the same reason scene_layout does: they name scenes that only exist in this file, and a
+	 * person who opens a second collection expects the second collection's grid, not the first one's (AGENTS 9.1:
+	 * a value is stored at the scope the UI exposes it). An absent key reads 0 = All, which is what a collection
+	 * written before this feature carried, so loading an old file changes nothing on screen. */
+	const bool gridManual = (ui->sceneGrid->GetMode() == SceneGridList::Mode::Manual);
+	obs_data_set_int(saveData, "scene_grid_mode", gridManual ? 1 : 0);
+
+	OBSDataArrayAutoRelease gridManualList = obs_data_array_create();
+	for (const QString &uuid : ui->sceneGrid->ManualSceneUuids()) {
+		OBSDataAutoRelease entry = obs_data_create();
+		obs_data_set_string(entry, "uuid", QT_TO_UTF8(uuid));
+		obs_data_array_push_back(gridManualList, entry);
+	}
+	obs_data_set_array(saveData, "scene_grid_manual", gridManualList);
+
 	if (vcamEnabled) {
 		OBSDataAutoRelease obj = obs_data_create();
 
@@ -1418,7 +1434,15 @@ retryScene:
 	if (api)
 		api->on_load(modulesObj);
 
-	obs_data_release(data);
+	/* NOTE: `data` must stay alive until after the scene-grid reads below - they are its last uses.
+	 * Releasing here (the shape this file carried until 2026-12-16) made `obs_data_get_int(data,
+	 * "scene_grid_mode")` and `obs_data_get_array(data, "scene_grid_manual")` a use-after-free:
+	 * obs_data_get_int -> get_item dereferences data->items of freed memory, c0000005 in obs.dll
+	 * (stack: OBSApp::OBSInit -> OBSBasic::OBSInit -> ActivateSceneCollection -> Load -> LoadData,
+	 * log ending right after the 'Starting stream due to command line parameter' line that sits
+	 * between the release and the reads). Whether it faulted was allocator luck - an AV in one
+	 * launch, a silent wrong grid state in the next (AGENTS 3b/9.17: read the owner's release, not
+	 * only the getter). */
 
 	if (!opt_starting_scene.empty())
 		opt_starting_scene.clear();
@@ -1444,6 +1468,35 @@ retryScene:
 		QMetaObject::invokeMethod(this, "StartVirtualCam", Qt::QueuedConnection);
 		opt_start_virtualcam = false;
 	}
+
+	/* The grid's view and its list of dragged scenes, read where the scene set is final - here, and not beside
+	 * the scene_layout line above, because the prune below has to ask which UUIDs name a scene this collection
+	 * actually loaded, and mid-load the answer is a timing artifact (a prune run from a row rebuild would eat a
+	 * person's list on a load that had not finished filling the tree).
+	 *
+	 * Both setters fire their signal only on an actual CHANGE, so the restatement and the sync are called by
+	 * hand here: a collection that restores the state the grid already holds produces no signal at all, and the
+	 * menu's check marks and the hint line would go on describing the collection that was open before this one
+	 * (AGENTS 9.19). */
+	const bool gridManual = (obs_data_get_int(data, "scene_grid_mode") != 0);
+	QStringList gridUuids;
+	OBSDataArrayAutoRelease gridManualList = obs_data_get_array(data, "scene_grid_manual");
+	if (gridManualList) {
+		const size_t gridCount = obs_data_array_count(gridManualList);
+		for (size_t i = 0; i < gridCount; i++) {
+			OBSDataAutoRelease entry = obs_data_array_item(gridManualList, i);
+			const char *uuid = obs_data_get_string(entry, "uuid");
+			if (uuid && *uuid)
+				gridUuids.append(QT_UTF8(uuid));
+		}
+	}
+	ui->sceneGrid->SetManualSceneUuids(gridUuids);
+	ui->sceneGrid->SetMode(gridManual ? SceneGridList::Mode::Manual : SceneGridList::Mode::All);
+	PruneSceneGridManualList();
+	RestateSceneGridMode();
+	ScheduleSceneGridSync();
+
+	obs_data_release(data);
 
 	LogScenes();
 
@@ -1504,6 +1557,17 @@ void OBSBasic::ClearSceneData()
 
 	CloseDialogs();
 
+	/* Retire the scene the preview is drawing BEFORE anything that owns it is
+	 * dropped. OBSBasic::currentScene is a std::atomic raw pointer the graphics
+	 * thread reads without a lock, and OBSScene's constructor addrefs it via
+	 * obs_scene_get_ref(), which dereferences the object - so a value left
+	 * pointing at a freed scene is a use-after-free on the draw path
+	 * (OBSBasicPreview::DrawOverflow -> GetCurrentScene, crash 2026-12-09
+	 * 22-33-49). Clearing the list below is what nulls it in the normal case
+	 * (SceneTree::Clear emits sceneSelectionChanged); this line is the belt,
+	 * and unlike the signal it cannot be forgotten by the next widget. */
+	currentScene = nullptr;
+
 	ClearVolumeControls();
 	ui->scenes->Clear();
 	ui->sources->Clear();
@@ -1514,6 +1578,14 @@ void OBSBasic::ClearSceneData()
 
 	for (int i = 0; i < MAX_CHANNELS; i++)
 		obs_set_output_source(i, nullptr);
+
+	/* The other registry that hands a source to the audio path: obs->audio holds a reference to
+	 * the source the monitoring deduplication dereferences on every audio frame, and the audio
+	 * thread is still running at this point. Detach it here, before the destroy queue below frees
+	 * what it points at - a borrowed pointer left in that member is what died on the audio thread
+	 * (crash report 2026-12-11 22-02-12), and a reference left in it instead would have kept the
+	 * source alive into obs_free_data(), which crashes somewhere worse. */
+	obs_clear_monitoring_duplication();
 
 	/* Reset VCam to default to clear its private scene and any references
 	 * it holds. It will be reconfigured during loading. */
