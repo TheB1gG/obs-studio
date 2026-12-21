@@ -52,3 +52,9 @@ build-aux/flatpak-github-action-modified-*
 
 # Local scratch files (see AGENTS.md section 5)
 /scratch/
+
+# The update feed this fork's client reads (see update/README.md). The two
+# channel pointer files are what Help → Check for Updates asks for, so they must
+# be in the tree and not caught by the catch-all at the top of this file.
+!/update
+
