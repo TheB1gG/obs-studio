@@ -9,6 +9,10 @@
 #include <util/platform.h>
 #include <util/threading.h>
 
+/* FFM_MAX_VIDEO_TRACKS: the bound the helper process and this plugin agree on for the video tracks
+ * of one run, and the size of the per-track arrays below. */
+#include "ffmpeg-mux/ffmpeg-mux.h"
+
 typedef DARRAY(struct encoder_packet) mux_packets_t;
 
 struct ffmpeg_muxer {
@@ -38,10 +42,12 @@ struct ffmpeg_muxer {
 	volatile bool muxing;
 	mux_packets_t mux_packets;
 
-	/* split file */
-	bool found_video;
+	/* split file. One offset per track, video included: a second video track has its own first
+	 * frame, and subtracting the primary track's offset from it shifts that whole track by the
+	 * difference between the two. */
+	bool found_video[FFM_MAX_VIDEO_TRACKS];
 	bool found_audio[MAX_AUDIO_MIXES];
-	int64_t video_pts_offset;
+	int64_t video_pts_offset[FFM_MAX_VIDEO_TRACKS];
 	int64_t audio_dts_offsets[MAX_AUDIO_MIXES];
 	bool split_file_ready;
 	volatile bool manual_split;

@@ -76,28 +76,37 @@ static inline void resize_buf_free(struct resize_buf *rb)
 
 /* ------------------------------------------------------------------------- */
 
-struct main_params {
-	char *file;
-	/* printable_file is file with any stream key information removed */
-	struct dstr printable_file;
-	int has_video;
-	int tracks;
+/* One video track, as the plugin described it. The block order is the wire format of the argv the
+ * plugin builds in build_command_line (obs-ffmpeg-mux.c): the track's slot first, then the fields
+ * below in this order. The slot travels with the block because it is the position of the packets
+ * that follow: a recording that fills slots 0 and 2 must not have its second track land in the
+ * stream built for slot 1. */
+struct video_params {
 	char *vcodec;
 	int vbitrate;
-	int gop;
 	int width;
 	int height;
-	int fps_num;
-	int fps_den;
 	int color_primaries;
 	int color_trc;
 	int colorspace;
 	int color_range;
 	int chroma_sample_location;
 	int max_luminance;
+	int fps_num;
+	int fps_den;
+	int codec_tag;
+};
+
+struct main_params {
+	char *file;
+	/* printable_file is file with any stream key information removed */
+	struct dstr printable_file;
+	int num_video;
+	int tracks;
+	struct video_params video[FFM_MAX_VIDEO_TRACKS];
+	int gop;
 	char *acodec;
 	char *muxer_settings;
-	int codec_tag;
 };
 
 struct audio_params {
@@ -138,13 +147,18 @@ struct io_buffer {
 
 struct ffmpeg_mux {
 	AVFormatContext *output;
-	AVStream *video_stream;
-	AVCodecContext *video_ctx;
+	/* One entry per video track, indexed by the track's slot — the position the plugin attached
+	 * the encoder at, which is the index every packet of that track carries. A slot that got no
+	 * parameter block stays null, so a hole in the list is never renumbered into another
+	 * track's stream. */
+	AVStream *video_streams[FFM_MAX_VIDEO_TRACKS];
+	AVCodecContext *video_ctx[FFM_MAX_VIDEO_TRACKS];
+	int num_video_streams;
 	AVPacket *packet;
 	struct audio_info *audio_infos;
 	struct main_params params;
 	struct audio_params *audio;
-	struct header video_header;
+	struct header video_header[FFM_MAX_VIDEO_TRACKS];
 	struct header *audio_header;
 	int num_audio_streams;
 	bool initialized;
@@ -174,7 +188,8 @@ static void header_free(struct header *header)
 static void free_avformat(struct ffmpeg_mux *ffm)
 {
 	if (ffm->output) {
-		avcodec_free_context(&ffm->video_ctx);
+		for (int i = 0; i < FFM_MAX_VIDEO_TRACKS; i++)
+			avcodec_free_context(&ffm->video_ctx[i]);
 
 		if ((ffm->output->oformat->flags & AVFMT_NOFILE) == 0) {
 			if (!ffmpeg_mux_is_network(ffm)) {
@@ -196,7 +211,9 @@ static void free_avformat(struct ffmpeg_mux *ffm)
 		free(ffm->audio_infos);
 	}
 
-	ffm->video_stream = NULL;
+	for (int i = 0; i < FFM_MAX_VIDEO_TRACKS; i++)
+		ffm->video_streams[i] = NULL;
+	ffm->num_video_streams = 0;
 	ffm->audio_infos = NULL;
 	ffm->num_audio_streams = 0;
 }
@@ -229,7 +246,8 @@ static void ffmpeg_mux_free(struct ffmpeg_mux *ffm)
 
 	free_avformat(ffm);
 
-	header_free(&ffm->video_header);
+	for (int i = 0; i < FFM_MAX_VIDEO_TRACKS; i++)
+		header_free(&ffm->video_header[i]);
 
 	if (ffm->audio_header) {
 		for (int i = 0; i < ffm->params.tracks; i++) {
@@ -336,12 +354,17 @@ static bool init_params(int *argc, char ***argv, struct main_params *params, str
 
 	if (!get_opt_str(argc, argv, &params->file, "file name"))
 		return false;
-	if (!get_opt_int(argc, argv, &params->has_video, "video track count"))
+	if (!get_opt_int(argc, argv, &params->num_video, "video track count"))
 		return false;
 	if (!get_opt_int(argc, argv, &params->tracks, "audio track count"))
 		return false;
 
-	if (params->has_video > 1 || params->has_video < 0) {
+	/* The count is a count, not the flag it used to be (0/1): a track had no identity beyond
+	 * "the video track", so it needed no slot. Every block below names the slot its packets will
+	 * carry, which is what keeps a hole in the plugin's slot list from renumbering a track into
+	 * another stream. A track named twice is two blocks claiming one stream: refuse, do not let
+	 * the second overwrite the first. */
+	if (params->num_video > FFM_MAX_VIDEO_TRACKS || params->num_video < 0) {
 		puts("Invalid number of video tracks\n");
 		return false;
 	}
@@ -349,38 +372,55 @@ static bool init_params(int *argc, char ***argv, struct main_params *params, str
 		puts("Invalid number of audio tracks\n");
 		return false;
 	}
-	if (params->has_video == 0 && params->tracks == 0) {
+	if (params->num_video == 0 && params->tracks == 0) {
 		puts("Must have at least 1 audio track or 1 video track\n");
 		return false;
 	}
 
-	if (params->has_video) {
-		if (!get_opt_str(argc, argv, &params->vcodec, "video codec"))
+	for (int i = 0; i < params->num_video; i++) {
+		struct video_params *video;
+		int slot = -1;
+
+		if (!get_opt_int(argc, argv, &slot, "video track slot"))
 			return false;
-		if (!get_opt_int(argc, argv, &params->vbitrate, "video bitrate"))
+		if (slot < 0 || slot >= FFM_MAX_VIDEO_TRACKS) {
+			printf("Video track slot %d is outside the %d this muxer carries\n", slot,
+			       FFM_MAX_VIDEO_TRACKS);
 			return false;
-		if (!get_opt_int(argc, argv, &params->width, "video width"))
+		}
+		if (params->video[slot].vcodec) {
+			printf("Video track slot %d was named twice\n", slot);
 			return false;
-		if (!get_opt_int(argc, argv, &params->height, "video height"))
+		}
+
+		video = &params->video[slot];
+
+		if (!get_opt_str(argc, argv, &video->vcodec, "video codec"))
 			return false;
-		if (!get_opt_int(argc, argv, &params->color_primaries, "video color primaries"))
+		if (!get_opt_int(argc, argv, &video->vbitrate, "video bitrate"))
 			return false;
-		if (!get_opt_int(argc, argv, &params->color_trc, "video color trc"))
+		if (!get_opt_int(argc, argv, &video->width, "video width"))
 			return false;
-		if (!get_opt_int(argc, argv, &params->colorspace, "video colorspace"))
+		if (!get_opt_int(argc, argv, &video->height, "video height"))
 			return false;
-		if (!get_opt_int(argc, argv, &params->color_range, "video color range"))
+		if (!get_opt_int(argc, argv, &video->color_primaries, "video color primaries"))
 			return false;
-		if (!get_opt_int(argc, argv, &params->chroma_sample_location, "video chroma sample location"))
+		if (!get_opt_int(argc, argv, &video->color_trc, "video color trc"))
 			return false;
-		if (!get_opt_int(argc, argv, &params->max_luminance, "video max luminance"))
+		if (!get_opt_int(argc, argv, &video->colorspace, "video colorspace"))
 			return false;
-		if (!get_opt_int(argc, argv, &params->fps_num, "video fps num"))
+		if (!get_opt_int(argc, argv, &video->color_range, "video color range"))
 			return false;
-		if (!get_opt_int(argc, argv, &params->fps_den, "video fps den"))
+		if (!get_opt_int(argc, argv, &video->chroma_sample_location, "video chroma sample location"))
 			return false;
-		if (!get_opt_int(argc, argv, &params->codec_tag, "video codec tag"))
-			params->codec_tag = 0;
+		if (!get_opt_int(argc, argv, &video->max_luminance, "video max luminance"))
+			return false;
+		if (!get_opt_int(argc, argv, &video->fps_num, "video fps num"))
+			return false;
+		if (!get_opt_int(argc, argv, &video->fps_den, "video fps den"))
+			return false;
+		if (!get_opt_int(argc, argv, &video->codec_tag, "video codec tag"))
+			video->codec_tag = 0;
 	}
 
 	if (params->tracks) {
@@ -425,11 +465,14 @@ static bool new_stream(struct ffmpeg_mux *ffm, AVStream **stream, const char *na
 	return true;
 }
 
-static void create_video_stream(struct ffmpeg_mux *ffm)
+static void create_video_stream(struct ffmpeg_mux *ffm, int slot)
 {
 	AVCodecContext *context;
 	void *extradata = NULL;
-	const char *name = ffm->params.vcodec;
+	const struct video_params *params = &ffm->params.video[slot];
+	struct header *header = &ffm->video_header[slot];
+	AVStream *stream = NULL;
+	const char *name = params->vcodec;
 
 	const AVCodecDescriptor *codec = avcodec_descriptor_get_by_name(name);
 	if (!codec) {
@@ -437,47 +480,46 @@ static void create_video_stream(struct ffmpeg_mux *ffm)
 		return;
 	}
 
-	if (!new_stream(ffm, &ffm->video_stream, name))
+	if (!new_stream(ffm, &stream, name))
 		return;
 
-	if (ffm->video_header.size) {
-		extradata = av_memdup(ffm->video_header.data, ffm->video_header.size);
+	if (header->size) {
+		extradata = av_memdup(header->data, header->size);
 	}
 
 	context = avcodec_alloc_context3(NULL);
 	context->codec_type = codec->type;
 	context->codec_id = codec->id;
-	context->codec_tag = ffm->params.codec_tag;
-	context->bit_rate = (int64_t)ffm->params.vbitrate * 1000;
-	context->width = ffm->params.width;
-	context->height = ffm->params.height;
-	context->coded_width = ffm->params.width;
-	context->coded_height = ffm->params.height;
-	context->color_primaries = ffm->params.color_primaries;
-	context->color_trc = ffm->params.color_trc;
-	context->colorspace = ffm->params.colorspace;
-	context->color_range = ffm->params.color_range;
-	context->chroma_sample_location = ffm->params.chroma_sample_location;
+	context->codec_tag = params->codec_tag;
+	context->bit_rate = (int64_t)params->vbitrate * 1000;
+	context->width = params->width;
+	context->height = params->height;
+	context->coded_width = params->width;
+	context->coded_height = params->height;
+	context->color_primaries = params->color_primaries;
+	context->color_trc = params->color_trc;
+	context->colorspace = params->colorspace;
+	context->color_range = params->color_range;
+	context->chroma_sample_location = params->chroma_sample_location;
 	context->extradata = extradata;
-	context->extradata_size = ffm->video_header.size;
-	context->time_base = (AVRational){ffm->params.fps_den, ffm->params.fps_num};
+	context->extradata_size = header->size;
+	context->time_base = (AVRational){params->fps_den, params->fps_num};
 
-	ffm->video_stream->time_base = context->time_base;
-	ffm->video_stream->avg_frame_rate = av_inv_q(context->time_base);
+	stream->time_base = context->time_base;
+	stream->avg_frame_rate = av_inv_q(context->time_base);
 
 	if (ffm->output->oformat->flags & AVFMT_GLOBALHEADER)
 		context->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
 
-	avcodec_parameters_from_context(ffm->video_stream->codecpar, context);
+	avcodec_parameters_from_context(stream->codecpar, context);
 
-	const int max_luminance = ffm->params.max_luminance;
+	const int max_luminance = params->max_luminance;
 	if (max_luminance > 0) {
 		size_t content_size;
 		AVContentLightMetadata *const content = av_content_light_metadata_alloc(&content_size);
 		content->MaxCLL = max_luminance;
 		content->MaxFALL = max_luminance;
-		av_packet_side_data_add(&ffm->video_stream->codecpar->coded_side_data,
-					&ffm->video_stream->codecpar->nb_coded_side_data,
+		av_packet_side_data_add(&stream->codecpar->coded_side_data, &stream->codecpar->nb_coded_side_data,
 					AV_PKT_DATA_CONTENT_LIGHT_LEVEL, (uint8_t *)content, content_size, 0);
 
 		AVMasteringDisplayMetadata *const mastering = av_mastering_display_metadata_alloc();
@@ -493,13 +535,14 @@ static void create_video_stream(struct ffmpeg_mux *ffm)
 		mastering->max_luminance = av_make_q(max_luminance, 1);
 		mastering->has_primaries = 1;
 		mastering->has_luminance = 1;
-		av_packet_side_data_add(&ffm->video_stream->codecpar->coded_side_data,
-					&ffm->video_stream->codecpar->nb_coded_side_data,
+		av_packet_side_data_add(&stream->codecpar->coded_side_data, &stream->codecpar->nb_coded_side_data,
 					AV_PKT_DATA_MASTERING_DISPLAY_METADATA, (uint8_t *)mastering,
 					sizeof(*mastering), 0);
 	}
 
-	ffm->video_ctx = context;
+	ffm->video_streams[slot] = stream;
+	ffm->video_ctx[slot] = context;
+	ffm->num_video_streams++;
 }
 
 static void create_audio_stream(struct ffmpeg_mux *ffm, int idx)
@@ -563,8 +606,13 @@ static void create_audio_stream(struct ffmpeg_mux *ffm, int idx)
 
 static bool init_streams(struct ffmpeg_mux *ffm)
 {
-	if (ffm->params.has_video)
-		create_video_stream(ffm);
+	/* In slot order, so the stream order in the file is the wire order of the tracks: the muxer
+	 * gives no ordering promise of its own, and a track that moves between two recordings of the
+	 * same def is a file the user cannot script against. */
+	for (int slot = 0; slot < FFM_MAX_VIDEO_TRACKS; slot++) {
+		if (ffm->params.video[slot].vcodec)
+			create_video_stream(ffm, slot);
+	}
 
 	if (ffm->params.tracks) {
 		ffm->audio_infos = calloc(ffm->params.tracks, sizeof(*ffm->audio_infos));
@@ -573,7 +621,7 @@ static bool init_streams(struct ffmpeg_mux *ffm)
 			create_audio_stream(ffm, i);
 	}
 
-	if (!ffm->video_stream && !ffm->num_audio_streams)
+	if (!ffm->num_video_streams && !ffm->num_audio_streams)
 		return false;
 
 	return true;
@@ -581,6 +629,12 @@ static bool init_streams(struct ffmpeg_mux *ffm)
 
 static void set_header(struct header *header, uint8_t *data, size_t size)
 {
+	if (!size) {
+		header->data = NULL;
+		header->size = 0;
+		return;
+	}
+
 	header->size = (int)size;
 	header->data = malloc(size);
 	memcpy(header->data, data, size);
@@ -589,7 +643,8 @@ static void set_header(struct header *header, uint8_t *data, size_t size)
 static void ffmpeg_mux_header(struct ffmpeg_mux *ffm, uint8_t *data, struct ffm_packet_info *info)
 {
 	if (info->type == FFM_PACKET_VIDEO) {
-		set_header(&ffm->video_header, data, (size_t)info->size);
+		if (info->index < FFM_MAX_VIDEO_TRACKS)
+			set_header(&ffm->video_header[info->index], data, (size_t)info->size);
 	} else {
 		set_header(&ffm->audio_header[info->index], data, (size_t)info->size);
 	}
@@ -634,7 +689,10 @@ static bool ffmpeg_mux_get_header(struct ffmpeg_mux *ffm)
 
 static inline bool ffmpeg_mux_get_extra_data(struct ffmpeg_mux *ffm)
 {
-	if (ffm->params.has_video) {
+	/* One header per video track, in the order the plugin wrote the parameter blocks. Each one
+	 * names its own slot in info->index, so a track arrives at the stream built from its own
+	 * block whatever position in this exchange it happens to sit at. */
+	for (int i = 0; i < ffm->params.num_video; i++) {
 		if (!ffmpeg_mux_get_header(ffm)) {
 			return false;
 		}
@@ -1023,8 +1081,8 @@ static int ffmpeg_mux_init(struct ffmpeg_mux *ffm, int argc, char *argv[])
 static inline int get_index(struct ffmpeg_mux *ffm, struct ffm_packet_info *info)
 {
 	if (info->type == FFM_PACKET_VIDEO) {
-		if (ffm->video_stream) {
-			return ffm->video_stream->id;
+		if (info->index < FFM_MAX_VIDEO_TRACKS && ffm->video_streams[info->index]) {
+			return ffm->video_streams[info->index]->id;
 		}
 	} else {
 		if ((int)info->index < ffm->num_audio_streams) {
@@ -1038,8 +1096,8 @@ static inline int get_index(struct ffmpeg_mux *ffm, struct ffm_packet_info *info
 static AVCodecContext *get_codec_context(struct ffmpeg_mux *ffm, struct ffm_packet_info *info)
 {
 	if (info->type == FFM_PACKET_VIDEO) {
-		if (ffm->video_stream) {
-			return ffm->video_ctx;
+		if (info->index < FFM_MAX_VIDEO_TRACKS && ffm->video_streams[info->index]) {
+			return ffm->video_ctx[info->index];
 		}
 	} else {
 		if ((int)info->index < ffm->num_audio_streams) {

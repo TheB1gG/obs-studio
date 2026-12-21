@@ -292,8 +292,16 @@ void av1_defaults(obs_data_t *settings)
 	obs_data_set_default_string(settings, "rate_control", "CQP");
 	obs_data_set_default_int(settings, "preset", 8);
 	obs_data_set_default_string(settings, "color_format", "NV12");
-	obs_data_set_default_int(settings, "color_space", VIDEO_CS_709);
-	obs_data_set_default_int(settings, "color_range", VIDEO_RANGE_PARTIAL);
+	/* The matrix and the range belong to the video mode, not to this plugin. obs_data_get_int
+	 * answers with a key's DEFAULT as well, and av1 reads color_space RAW into info.colorspace -
+	 * so with VIDEO_CS_709 registered here, a canvas configured for BT.2020 was scaled and tagged
+	 * as BT.709 whenever nothing wrote the key. The read already falls back to the video info for
+	 * VIDEO_CS_DEFAULT, which is exactly what DEFAULT means: "the encoder has no opinion". Same
+	 * class as the obs-nvenc fix of 2026-12-06 (nvenc-properties.c). color_range is not read here
+	 * at all (info.range comes from the video info), so its default could not reach a file either
+	 * way - it is set to DEFAULT so this block cannot be copied into a plugin that does read it. */
+	obs_data_set_default_int(settings, "color_space", VIDEO_CS_DEFAULT);
+	obs_data_set_default_int(settings, "color_range", VIDEO_RANGE_DEFAULT);
 }
 
 static bool rate_control_modified(obs_properties_t *ppts, obs_property_t *p, obs_data_t *settings)

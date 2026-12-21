@@ -42,6 +42,7 @@ target_sources(
     obs-ffmpeg-output.h
     obs-ffmpeg-source.c
     obs-ffmpeg-video-encoders.c
+    obs-ffmpeg-vp9.c
     obs-ffmpeg.c
 )
 

@@ -980,11 +980,11 @@ static bool try_connect(struct ffmpeg_output *output)
 	config.audio_tracks = (int)obs_output_get_mixers(output->output);
 	config.audio_mix_count = get_audio_mix_count(config.audio_tracks);
 
-	/* Match the identity-RGB VUI (GBRA/GBR10 texture) so the colr box doesn't conflict with it */
+	/* The identity-RGB rule, asked once for every writer in this fork
+	 * (libobs' obs_encoder_is_identity_rgb): a track carrying raw G/B/R samples is tagged identity +
+	 * full, because that is what the encoder wrote into its own VUI. */
 	obs_encoder_t *video_encoder = obs_output_get_video_encoder(output->output);
-	const bool rgb_identity = video_encoder &&
-			(obs_encoder_video_tex_active(video_encoder, VIDEO_FORMAT_GBRA) ||
-			 obs_encoder_video_tex_active(video_encoder, VIDEO_FORMAT_GBR10));
+	const bool rgb_identity = obs_encoder_is_identity_rgb(video_encoder);
 
 	if (rgb_identity) {
 		config.color_range = AVCOL_RANGE_JPEG;
@@ -992,9 +992,31 @@ static bool try_connect(struct ffmpeg_output *output)
 		config.color_primaries = AVCOL_PRI_UNSPECIFIED;
 		config.color_trc = AVCOL_TRC_UNSPECIFIED;
 	} else {
-		config.color_range = voi->range == VIDEO_RANGE_FULL ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
-		config.colorspace = format_is_yuv(voi->format) ? AVCOL_SPC_BT709 : AVCOL_SPC_RGB;
-		switch (voi->colorspace) {
+		/* The encoder's own colour, resolved by the rule this fork already follows twice
+		 * (mp4-mux-internal.h's get_colour_information for the hybrid containers, and the
+		 * ffmpeg muxer's per-track block): the published preference wins, because those are
+		 * the values the plugin writes into its VUI, and only an encoder that publishes
+		 * nothing falls back - then to the mix that encoder is actually fed, not to the
+		 * session's canvas, which is one colour for every track and cannot describe this one. */
+		/* The same resolution as the ffmpeg muxer's per-track block, owned by libobs
+		 * (obs_encoder_get_delivery_colour): the mix the encoder draws from wins for a texture-fed
+		 * encoder, because its published values can be a request the pipeline answered differently;
+		 * the published values win for a CPU encoder, which converts inside the plugin and has no
+		 * mix of its own to ask. */
+		enum video_colorspace enc_space;
+		enum video_range_type enc_range;
+		enum video_format enc_format;
+		obs_encoder_get_delivery_colour(video_encoder, &enc_space, &enc_range, &enc_format);
+		if (enc_space == VIDEO_CS_DEFAULT)
+			enc_space = voi->colorspace;
+		if (enc_range == VIDEO_RANGE_DEFAULT)
+			enc_range = voi->range;
+		if (enc_format == VIDEO_FORMAT_NONE)
+			enc_format = voi->format;
+
+		config.color_range = enc_range == VIDEO_RANGE_FULL ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+		config.colorspace = format_is_yuv(enc_format) ? AVCOL_SPC_BT709 : AVCOL_SPC_RGB;
+		switch (enc_space) {
 		case VIDEO_CS_601:
 			config.color_primaries = AVCOL_PRI_SMPTE170M;
 			config.color_trc = AVCOL_TRC_SMPTE170M;

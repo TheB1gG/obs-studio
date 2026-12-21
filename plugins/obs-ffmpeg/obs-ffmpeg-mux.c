@@ -131,7 +131,7 @@ bool active(struct ffmpeg_muxer *stream)
 	return os_atomic_load_bool(&stream->active);
 }
 
-static void add_video_encoder_params(struct ffmpeg_muxer *stream, os_process_args_t *args, obs_encoder_t *vencoder)
+static void add_video_encoder_params(os_process_args_t *args, obs_encoder_t *vencoder, size_t slot)
 {
 	obs_data_t *settings = obs_encoder_get_settings(vencoder);
 	int bitrate = (int)obs_data_get_int(settings, "bitrate");
@@ -146,10 +146,62 @@ static void add_video_encoder_params(struct ffmpeg_muxer *stream, os_process_arg
 
 	obs_data_release(settings);
 
-	/* Match the identity-RGB VUI (GBRA/GBR10 texture) so the colr box doesn't conflict with it */
-	const bool rgb_identity = vencoder &&
-			(obs_encoder_video_tex_active(vencoder, VIDEO_FORMAT_GBRA) ||
-			 obs_encoder_video_tex_active(vencoder, VIDEO_FORMAT_GBR10));
+	/* The identity-RGB rule, asked once and answered the same way as this plugin's other writer and
+	 * as mp4-mux: the colr box has to describe the samples the encoder was actually given, and an
+	 * encoder fed raw G/B/R writes an identity matrix at full range. Measured 2026-12-05, a
+	 * definition naming GBRA produced yuv420p tagged bt709 in both layers - the name parsed to
+	 * nothing upstream, and where the RGB encode does run, this predicate is what keeps the container
+	 * from contradicting the stream's VUI. */
+	const bool rgb_identity = obs_encoder_is_identity_rgb(vencoder);
+
+	/* The track's OWN colour, resolved the way this fork's other container writer resolves it
+	 * (mp4-mux-internal.h's get_colour_information, which the hybrid mp4/mov use): the encoder's
+	 * published preference wins - obs_encoder_get_preferred_video_format/color_space/range are
+	 * stored from this encoder's own color_format/color_space/color_range settings by
+	 * apply_encoder_color_settings, and they are the values the plugin writes into its VUI - and
+	 * only an encoder that publishes nothing falls back, and then to the mix that encoder is
+	 * actually fed, not to the session's canvas. Asking the canvas for every track - which this
+	 * function did, while taking vencoder and the slot that track's packets carry - let the
+	 * container contradict the stream it holds: measured 2026-12-05 on
+	 * D:/obs/2026-12-05_16-10-53.mkv, whose encoder definition named color_range=Full over a canvas
+	 * of [Video] ColorRange=Partial, so the file carried ColourRange=limited in its Matroska Colour
+	 * element while its HEVC SPS said video_full_range_flag=1 - one file tagged limited and full at
+	 * the same time, which is what the user sees in MediaInfo. The session has ONE canvas colour; a
+	 * multi-track recording has one colour per track, which is what a per-track function is for. */
+	/* One resolution for the track, owned by libobs (obs_encoder_get_delivery_colour): the mix the
+	 * encoder draws from wins for a texture-fed encoder, because for one the published values are a
+	 * REQUEST the pipeline may have answered differently - a refused RGB format lands on NV12/limited
+	 * and the plugin writes its VUI from that mix, so tagging the container from the wish reproduced
+	 * the one-file-two-answers defect from the other side (measured 2026-12-05). */
+	enum video_colorspace track_space;
+	enum video_range_type track_range;
+	enum video_format track_format;
+	obs_encoder_get_delivery_colour(vencoder, &track_space, &track_range, &track_format);
+	if (track_space == VIDEO_CS_DEFAULT)
+		track_space = info->colorspace;
+	if (track_range == VIDEO_RANGE_DEFAULT)
+		track_range = info->range;
+	if (track_format == VIDEO_FORMAT_NONE)
+		track_format = info->format;
+
+	/* The same argument for the frame rate: a def that names 15 fps over a 60 fps canvas encodes
+	 * 15 and must be tagged 15 (obs_encoder_get_fps_num answers for the mix this encoder draws
+	 * from, which is the encoder's own reduced-rate mix when a divisor was applied). */
+	uint32_t track_fps_num = vencoder ? obs_encoder_get_fps_num(vencoder) : 0;
+	uint32_t track_fps_den = vencoder ? obs_encoder_get_fps_den(vencoder) : 0;
+	/* The divisor, because the mix does not know about it: a definition that names 15 fps over a 30 fps
+	 * canvas produces 15 (obs_encoder_get_fps_num still answers 30/1 - the mix's rate), so the tag has to
+	 * carry the division or it promises a rate the track does not keep. Widening the denominator is exact -
+	 * 30/1 with divisor 2 is 30/2 - and keeps a 60000/1001 session's 59.94 intact when the divisor is 1. */
+	uint32_t track_divisor = vencoder ? obs_encoder_get_frame_rate_divisor(vencoder) : 1;
+	if (!track_divisor)
+		track_divisor = 1;
+	if (track_fps_num && track_fps_den && track_divisor > 1)
+		track_fps_den *= track_divisor;
+	if (!track_fps_num || !track_fps_den) {
+		track_fps_num = info->fps_num;
+		track_fps_den = info->fps_den;
+	}
 
 	enum AVColorPrimaries pri;
 	enum AVColorTransferCharacteristic trc;
@@ -167,7 +219,7 @@ static void add_video_encoder_params(struct ffmpeg_muxer *stream, os_process_arg
 		pri = AVCOL_PRI_UNSPECIFIED;
 		trc = AVCOL_TRC_UNSPECIFIED;
 		spc = AVCOL_SPC_UNSPECIFIED;
-		switch (info->colorspace) {
+		switch (track_space) {
 		case VIDEO_CS_601:
 			pri = AVCOL_PRI_SMPTE170M;
 			trc = AVCOL_TRC_SMPTE170M;
@@ -195,25 +247,34 @@ static void add_video_encoder_params(struct ffmpeg_muxer *stream, os_process_arg
 			spc = AVCOL_SPC_BT2020_NCL;
 		}
 
-		range = (info->range == VIDEO_RANGE_FULL) ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
-		chroma_location = determine_chroma_location(obs_to_ffmpeg_video_format(info->format), spc);
+		range = (track_range == VIDEO_RANGE_FULL) ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+		/* The chroma siting follows the picture this track actually carries, not the canvas's:
+		 * a 4:4:4/RGB track and a 4:2:0 one from the same session do not share it. */
+		chroma_location = determine_chroma_location(obs_to_ffmpeg_video_format(track_format), spc);
 	}
 
 	const int max_luminance = (trc == AVCOL_TRC_SMPTE2084) ? (int)obs_get_video_hdr_nominal_peak_level()
 							       : ((trc == AVCOL_TRC_ARIB_STD_B67) ? 1000 : 0);
 
+	/* The slot first, then the fields in the order ffmpeg-mux.c's struct video_params reads them.
+	 * The slot is what makes the block self-describing: it is the index the helper stores these
+	 * parameters at and the index every packet of this track carries, so a track cannot be
+	 * renumbered by the position it happens to sit at in this list. */
+	os_process_args_add_argf(args, "%d", (int)slot);
 	os_process_args_add_arg(args, obs_encoder_get_codec(vencoder));
 	os_process_args_add_argf(args, "%d", bitrate);
-	os_process_args_add_argf(args, "%d", obs_output_get_width(stream->output));
-	os_process_args_add_argf(args, "%d", obs_output_get_height(stream->output));
+	/* The track's own picture: obs_output_get_width() answers for slot 0, which is a different
+	 * rendition as soon as a second track is scaled to a different size. */
+	os_process_args_add_argf(args, "%d", (int)obs_encoder_get_width(vencoder));
+	os_process_args_add_argf(args, "%d", (int)obs_encoder_get_height(vencoder));
 	os_process_args_add_argf(args, "%d", (int)pri);
 	os_process_args_add_argf(args, "%d", (int)trc);
 	os_process_args_add_argf(args, "%d", (int)spc);
 	os_process_args_add_argf(args, "%d", (int)range);
 	os_process_args_add_argf(args, "%d", (int)chroma_location);
 	os_process_args_add_argf(args, "%d", max_luminance);
-	os_process_args_add_argf(args, "%d", (int)info->fps_num);
-	os_process_args_add_argf(args, "%d", (int)info->fps_den);
+	os_process_args_add_argf(args, "%d", (int)track_fps_num);
+	os_process_args_add_argf(args, "%d", (int)track_fps_den);
 	os_process_args_add_argf(args, "%d", codec_tag);
 }
 
@@ -283,9 +344,33 @@ static void add_muxer_params(os_process_args_t *args, struct ffmpeg_muxer *strea
 
 static void build_command_line(struct ffmpeg_muxer *stream, os_process_args_t **args, const char *path)
 {
-	obs_encoder_t *vencoder = obs_output_get_video_encoder(stream->output);
+	obs_encoder_t *vencoders[FFM_MAX_VIDEO_TRACKS];
+	size_t vslots[FFM_MAX_VIDEO_TRACKS];
+	int num_video = 0;
 	obs_encoder_t *aencoders[MAX_AUDIO_MIXES];
 	int num_tracks = 0;
+
+	/* Every slot the caller filled, in slot order, and never compacted: a track's identity is the
+	 * slot its packets carry, so a list that turned slots 0 and 2 into 0 and 1 would write slot
+	 * 2's packets into the stream built for slot 1. The slot travels with the block for that
+	 * reason, and the loop stops at the count this muxer can carry. */
+	int occupied = 0;
+	for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++) {
+		obs_encoder_t *vencoder = obs_output_get_video_encoder2(stream->output, i);
+		if (!vencoder)
+			continue;
+
+		occupied++;
+		if (num_video < FFM_MAX_VIDEO_TRACKS) {
+			vencoders[num_video] = vencoder;
+			vslots[num_video] = i;
+			num_video++;
+		}
+	}
+	if (occupied > num_video)
+		warn("%d video tracks are attached but this muxer carries %d: the track(s) past slot %d "
+		     "are not written",
+		     occupied, FFM_MAX_VIDEO_TRACKS, FFM_MAX_VIDEO_TRACKS - 1);
 
 	for (;;) {
 		obs_encoder_t *aencoder = obs_output_get_audio_encoder(stream->output, num_tracks);
@@ -302,11 +387,11 @@ static void build_command_line(struct ffmpeg_muxer *stream, os_process_args_t **
 
 	dstr_copy(&stream->path, path);
 	os_process_args_add_arg(*args, path);
-	os_process_args_add_argf(*args, "%d", vencoder ? 1 : 0);
+	os_process_args_add_argf(*args, "%d", num_video);
 	os_process_args_add_argf(*args, "%d", num_tracks);
 
-	if (vencoder)
-		add_video_encoder_params(stream, *args, vencoder);
+	for (int i = 0; i < num_video; i++)
+		add_video_encoder_params(*args, vencoders[i], vslots[i]);
 
 	if (num_tracks) {
 		os_process_args_add_arg(*args, obs_encoder_get_codec(aencoders[0]));
@@ -349,8 +434,10 @@ static void set_file_not_readable_error(struct ffmpeg_muxer *stream, obs_data_t 
 
 inline static void ts_offset_clear(struct ffmpeg_muxer *stream)
 {
-	stream->found_video = false;
-	stream->video_pts_offset = 0;
+	for (size_t i = 0; i < FFM_MAX_VIDEO_TRACKS; i++) {
+		stream->found_video[i] = false;
+		stream->video_pts_offset[i] = 0;
+	}
 
 	for (size_t i = 0; i < MAX_AUDIO_MIXES; i++) {
 		stream->found_audio[i] = false;
@@ -366,9 +453,12 @@ static inline int64_t packet_pts_usec(struct encoder_packet *packet)
 inline static void ts_offset_update(struct ffmpeg_muxer *stream, struct encoder_packet *packet)
 {
 	if (packet->type == OBS_ENCODER_VIDEO) {
-		if (!stream->found_video) {
-			stream->video_pts_offset = packet->pts;
-			stream->found_video = true;
+		/* Per track: the tracks of one recording do not have to share a first frame, and a
+		 * split that subtracted the primary's offset from every track would shift the
+		 * secondary by the difference between them. */
+		if (packet->track_idx < FFM_MAX_VIDEO_TRACKS && !stream->found_video[packet->track_idx]) {
+			stream->video_pts_offset[packet->track_idx] = packet->pts;
+			stream->found_video[packet->track_idx] = true;
 		}
 		return;
 	}
@@ -382,15 +472,22 @@ inline static void ts_offset_update(struct ffmpeg_muxer *stream, struct encoder_
 
 static inline void update_encoder_settings(struct ffmpeg_muxer *stream, const char *path)
 {
-	obs_encoder_t *vencoder = obs_output_get_video_encoder(stream->output);
 	const char *ext = strrchr(path, '.');
 
-	/* if using m3u8, repeat headers */
+	/* if using m3u8, repeat headers - on every video track, because each track's own segment
+	 * stream needs its own parameter sets, and a slot the caller left empty has nothing to
+	 * update. */
 	if (ext && strcmp(ext, ".m3u8") == 0) {
-		obs_data_t *settings = obs_encoder_get_settings(vencoder);
-		obs_data_set_bool(settings, "repeat_headers", true);
-		obs_encoder_update(vencoder, settings);
-		obs_data_release(settings);
+		for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++) {
+			obs_encoder_t *vencoder = obs_output_get_video_encoder2(stream->output, i);
+			if (!vencoder)
+				continue;
+
+			obs_data_t *settings = obs_encoder_get_settings(vencoder);
+			obs_data_set_bool(settings, "repeat_headers", true);
+			obs_encoder_update(vencoder, settings);
+			obs_data_release(settings);
+		}
 	}
 }
 
@@ -632,8 +729,10 @@ bool write_packet(struct ffmpeg_muxer *stream, struct encoder_packet *packet)
 
 	if (stream->split_file) {
 		if (is_video) {
-			info.dts -= stream->video_pts_offset;
-			info.pts -= stream->video_pts_offset;
+			const int64_t offset = info.index < FFM_MAX_VIDEO_TRACKS ? stream->video_pts_offset[info.index]
+										 : 0;
+			info.dts -= offset;
+			info.pts -= offset;
 		} else {
 			info.dts -= stream->audio_dts_offsets[info.index];
 			info.pts -= stream->audio_dts_offsets[info.index];
@@ -673,13 +772,24 @@ static bool send_audio_headers(struct ffmpeg_muxer *stream, obs_encoder_t *aenco
 
 static bool send_video_headers(struct ffmpeg_muxer *stream)
 {
-	obs_encoder_t *vencoder = obs_output_get_video_encoder(stream->output);
+	/* One header per video track, in the order build_command_line wrote the parameter blocks: the
+	 * helper reads exactly num_video of them before it opens the file, and each one names the
+	 * slot it belongs to. A run with no video track writes none, which is what a count of zero
+	 * says - it used to fail the whole start on a null encoder's missing extra data. */
+	for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++) {
+		obs_encoder_t *vencoder = obs_output_get_video_encoder2(stream->output, i);
+		if (!vencoder)
+			continue;
 
-	struct encoder_packet packet = {.type = OBS_ENCODER_VIDEO, .timebase_den = 1};
+		struct encoder_packet packet = {.type = OBS_ENCODER_VIDEO, .timebase_den = 1, .track_idx = i};
 
-	if (!obs_encoder_get_extra_data(vencoder, &packet.data, &packet.size))
-		return false;
-	return write_packet(stream, &packet);
+		if (!obs_encoder_get_extra_data(vencoder, &packet.data, &packet.size))
+			return false;
+		if (!write_packet(stream, &packet))
+			return false;
+	}
+
+	return true;
 }
 
 bool send_headers(struct ffmpeg_muxer *stream)
@@ -705,8 +815,11 @@ bool send_headers(struct ffmpeg_muxer *stream)
 
 static inline bool should_split(struct ffmpeg_muxer *stream, struct encoder_packet *packet)
 {
-	/* split at video frame */
-	if (packet->type != OBS_ENCODER_VIDEO)
+	/* split at the primary track's video frame. The tracks of one recording are keyframe-aligned
+	 * by their group, and cutting on a secondary track's grid would open the next file with a
+	 * non-keyframe first frame on the primary track - the shape that makes the file unseekable.
+	 * (mp4_output's should_split makes the same test.) */
+	if (packet->type != OBS_ENCODER_VIDEO || packet->track_idx > 0)
 		return false;
 
 	/* don't split group of pictures */
@@ -880,7 +993,15 @@ uint64_t ffmpeg_mux_total_bytes(void *data)
 
 struct obs_output_info ffmpeg_muxer = {
 	.id = "ffmpeg_muxer",
-	.flags = OBS_OUTPUT_AV | OBS_OUTPUT_ENCODED | OBS_OUTPUT_MULTI_TRACK | OBS_OUTPUT_CAN_PAUSE,
+	/* OBS_OUTPUT_MULTI_TRACK is the **audio** bit (libobs/obs-output.h); the video bit is what
+	 * lets a caller attach a second video encoder at all - without it,
+	 * obs_output_set_video_encoder2 refuses idx > 0 in silence, so a "two track" recording wrote
+	 * one track and nothing said so. The helper writes one stream per track it was given; the
+	 * container answers for the rest, because a format ffmpeg cannot carry several video streams
+	 * in fails at avformat_write_header with its own message (FFM_UNSUPPORTED) - a refusal the
+	 * user reads, not a file with a track missing. */
+	.flags = OBS_OUTPUT_AV | OBS_OUTPUT_ENCODED | OBS_OUTPUT_MULTI_TRACK | OBS_OUTPUT_MULTI_TRACK_VIDEO |
+		 OBS_OUTPUT_CAN_PAUSE,
 	.get_name = ffmpeg_mux_getname,
 	.create = ffmpeg_mux_create,
 	.destroy = ffmpeg_mux_destroy,
