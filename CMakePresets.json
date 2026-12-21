@@ -51,28 +51,28 @@
         "obsproject.com/obs-studio": {
           "dependencies": {
             "prebuilt": {
-              "version": "2026-10-11",
+              "version": "2026-12-16",
               "baseUrl": "https://github.com/TheB1gG/obs-deps/releases/download",
               "label": "Pre-Built obs-deps",
               "hashes": {
-                "macos-universal": "27d7ddba02ff1fa98f85ddefa0d543f2c1dc7f098b702f08127816c35cffb0a7",
-                "windows-x64": "d41ed427a2fbd80d121bc8a66e044acef652333c16af3dfa240ee63e535ad5b2",
-                "windows-x86": "d3a6d95ec43b1bd00d4ea8ebf7eefea57b45de0751dc02dcba9ddb967e8842b5",
-                "windows-arm64": "f6750a36b07d72adf0930d73e0c0d1ef091ab603e82d56707045e6cf422f2677"
+                "macos-universal": "d80639aa62748fd6e4e865e4a864bed5c1d55e881e62f8948d8e75e08f167ec2",
+                "windows-x64": "3cfa100de39b2e5b9ce73bf787207671dd6c71276c79448827227280f4936de4",
+                "windows-x86": "cdd2f66b05b448486001cf980da8f38b1e9ada9fc527cb92aa5799b0ff554342",
+                "windows-arm64": "c2e8b6ee2059c4ffbe1ce5c289c7412c3875799a93ce1b4aea409462aea0d4eb"
               }
             },
             "qt6": {
-              "version": "2026-10-11",
+              "version": "2026-12-16",
               "baseUrl": "https://github.com/TheB1gG/obs-deps/releases/download",
               "label": "Pre-Built Qt6",
               "hashes": {
-                "macos-universal": "685d6c5c5efc48bcd66193cce8e3df8efaf0c487e73fcaf31e7db7f5175ee5c0",
-                "windows-x64": "f312946adf134f2c14dad21a71b5cf7fcd42a31515aa160a3ed1b6031b7198b2",
-                "windows-arm64": "73b0eecceaef0c3705b2601adc91ea73d801bb60fc3f37629150b6dc78f348ad"
+                "macos-universal": "2d58a13bf78c8ac5af29af005cb1d500a4427d5a77afc5906300ce227a57f2fe",
+                "windows-x64": "29e12de4c728cce4f75df3a9917fb7c09d48c30dfe2a7913bc55b789a4172ebf",
+                "windows-arm64": "6508c1815b5aee5abf2ab1e9d3d122615dc5d57478e7c0c750f4a5eb6f46c310"
               },
               "debugSymbols": {
-                "windows-x64": "02d574854450d83630ce8c505ecab90c86f0f60fc53a1630b0a152abae7f7823",
-                "windows-arm64": "97b71e491cbe7c223e24e5aca8003e78235e95e77533be70f9404d5e570e2439"
+                "windows-x64": "d40581aecdd582119adc4df4fb1a853321f939c086220cdc2fb10954eb84f9ab",
+                "windows-arm64": "725a0c0360b2e801411a6b078f18eae01f9c43386c0ad236d8d714240a5add8f"
               }
             },
             "cef": {
@@ -146,11 +146,11 @@
         },
         "SPARKLE_APPCAST_URL": {
           "type": "STRING",
-          "value": "https://obsproject.com/osx_update/updates_$(ARCHS)_v2.xml"
+          "value": ""
         },
         "SPARKLE_PUBLIC_KEY": {
           "type": "STRING",
-          "value": "HQ5/Ba9VHOuEWaM0jtVjZzgHKFJX9YTl+HNVpgNF0iM="
+          "value": ""
         },
         "ENABLE_BROWSER": true
       }
