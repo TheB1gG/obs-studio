@@ -49,13 +49,37 @@ struct vp9_caps {
 	uint32_t max_reference_frames;
 };
 
+/* Runtime-probed 4:4:4 / identity-RGB capability of a single QSV adapter.
+ *
+ * Same contract as struct vp9_caps above, and for the same reason: a colour format is offered in
+ * the standard "Color Format" dropdown (libobs' add_encoder_color_properties), mapped by the
+ * plugin's get_video_info, and accepted by obs_qsv_create() only when the MFX/oneVPL runtime has
+ * ANSWERED for it on this adapter. A field that was never queried, or that the query refused,
+ * stays false and therefore stays unoffered - the offer is never wider than the delivery.
+ *
+ * What is probed is the request the encoder really makes (QSV_Encoder_Internal.cpp's
+ * video_fmt_y410 branch and obs_qsv11.c's REXT derivation): the codec id, MFX_PROFILE_HEVC_REXT
+ * for HEVC, MFX_FOURCC_Y410 with MFX_CHROMAFORMAT_YUV444, 10-bit, Shift = 0. Y410 is the single
+ * carrier every 4:4:4 and identity-RGB ask of this plugin rides, 8-bit values included (they
+ * zero-extend into the 10-bit container), so one bit per codec is the whole question. */
+struct rgb444_caps {
+	bool hevc_y410; /* HEVC REXT + Y410 4:4:4: gates I444/Y410 and the BGRA/GBRA/GBRP/GBR10/R10L family */
+	bool avc_y410;  /* AVC + Y410 4:4:4. The MFX API exposes no 4:4:4 AVC profile (mfxstructures.h
+	                 * stops at MFX_PROFILE_AVC_HIGH_422), so this answers false on every adapter
+	                 * today and H.264 therefore offers no RGB entry. Probed rather than asserted:
+	                 * a driver that ever returns success for it turns the offer on through the one
+	                 * predicate (qsv_444_carrier_supported), and the profile question it would then
+	                 * raise is named beside that predicate. */
+};
+
 struct adapter_info {
 	bool is_intel;
 	bool is_dgpu;
 	bool supports_av1;
 	bool supports_hevc;
 	bool supports_vp9;
-	struct vp9_caps vp9; /* runtime-probed VP9 profile/format capabilities */
+	struct vp9_caps vp9;    /* runtime-probed VP9 profile/format capabilities */
+	struct rgb444_caps rgb; /* runtime-probed 4:4:4 / identity-RGB capabilities */
 };
 
 #define MAX_ADAPTERS 10
@@ -190,6 +214,11 @@ int GetFreeSurfaceIndex(mfxFrameSurface1 **pSurfacesPool, mfxU16 nPoolSize);
 typedef struct {
 	mfxBitstream mfxBS;
 	mfxSyncPoint syncp;
+	uint64_t submitted_ts; /* MFX-space timestamp (qsvPTS) assigned when this slot's
+	                        * frame was submitted via Encode/Encode_tex. The driver may
+	                        * restart its internal timestamp base after Reset()/Init(),
+	                        * so delivered packets carry the value we actually sent -
+	                        * see qsv_fix_timestamps() in obs-qsv11.c. */
 } Task;
 
 // Get free task

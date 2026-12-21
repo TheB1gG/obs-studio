@@ -337,8 +337,20 @@ static void obs_qsv_defaults(obs_data_t *settings, int ver, enum qsv_codec codec
 	 * 10-bit (P010). VP9 starts on the 8-bit NV12 / profile 0 path. */
 	obs_data_set_default_string(settings, "color_format", codec == QSV_CODEC_AVC ? "NV12" :
 	                                      (codec == QSV_CODEC_VP9 ? "NV12" : "P010"));
-	obs_data_set_default_int(settings, "color_space", VIDEO_CS_709);
-	obs_data_set_default_int(settings, "color_range", VIDEO_RANGE_PARTIAL);
+	/* The two colour keys are registered, never read: this plugin takes its range and its matrix from the
+	 * mix it is fed (params.VideoFullRange = voi->range == VIDEO_RANGE_FULL, and ColourPrimaries /
+	 * ColourTransferCharacteristics from voi->colorspace), so libobs' has_user_value gate of 2026-12-06
+	 * already stopped these lines from overriding the video mode - the P010 full-range and 601 cells of
+	 * scratch/tmp/p010-tint-check.ps1 are what say so. What that gate could not reach is the WIDGET:
+	 * OBSPropertiesView shows the entry whose value the settings hold, so a concrete default here made
+	 * every QSV encoder form display "Rec. 709" / "Partial (Limited)" as if someone had chosen them
+	 * while the encode followed a 601/Full video mode - the display and the behaviour disagreeing by one
+	 * entry, which is the same defect AGENTS 9.2 forbids, one layer over. DEFAULT is the honest value for
+	 * a key the plugin has no opinion about, and it is the entry the form must show for that to be true.
+	 * color_format is NOT touched: a plugin's own P010/NV12 default is how a 10-bit delivery is asked for
+	 * at all, and gating that would silently drop every P010 mix. */
+	obs_data_set_default_int(settings, "color_space", VIDEO_CS_DEFAULT);
+	obs_data_set_default_int(settings, "color_range", VIDEO_RANGE_DEFAULT);
 }
 
 static void obs_qsv_defaults_h264_v1(obs_data_t *settings)
@@ -372,6 +384,75 @@ static void vp9_aggregate_caps(struct vp9_caps *out)
 	}
 	out->encoder_supported = out->profile0_nv12_8bit || out->profile1_ayuv_8bit ||
 	                         out->profile2_p010_10bit || out->profile3_y410_10bit;
+}
+
+/* Aggregate the runtime-probed 4:4:4 / identity-RGB answer across all Intel adapters, the way
+ * vp9_aggregate_caps() does for the VP9 profiles: a capability is available if ANY adapter's
+ * MFXVideoENCODE_Query returned success for it (a session may run on either). */
+static void rgb444_aggregate_caps(struct rgb444_caps *out)
+{
+	memset(out, 0, sizeof(*out));
+	for (size_t i = 0; i < adapter_count; i++) {
+		if (!adapters[i].is_intel)
+			continue;
+		out->hevc_y410 |= adapters[i].rgb.hevc_y410;
+		out->avc_y410 |= adapters[i].rgb.avc_y410;
+	}
+}
+
+/* The ONE place that decides whether a 4:4:4 / identity-RGB colour format may be used for a codec.
+ * The delivery decision (obs_qsv_video_info_hevc_tex - which is also what libobs filters the standard
+ * "Color Format" dropdown with, through add_encoder_color_properties -> encoder_accepts_format) and
+ * the final acceptance (obs_qsv_create) both ask this, so the offer can never end up wider than what
+ * the encoder will actually take. That invariant is what the H.264 RGB row of the pixel gate taught:
+ * measured 2026-12-05, a definition naming GBRA on obs_qsv11_v2 encoded 4:2:0 while the card still
+ * showed the request, and only libobs' refusal line made it visible.
+ *
+ * The family is exactly what the Y410 carrier handles: the two spellings of 8-bit 4:4:4 YUV the HEVC
+ * route already accepted (I444, Y410) and every identity-RGB spelling a definition or a provider
+ * document can name - the 8-bit texture layout, its packed and planar relatives, and the 10-bit pair
+ * the route has always mapped. YUV444P10, I412, R10P and GBRP12 stay outside it: this plugin has no
+ * route for them, and a format with no route is not offered (AGENTS 9.2).
+ *
+ * H.264 answers false on every adapter today, and that answer is MEASURED rather than asserted: the
+ * adapter probe asks MFX for AVC + Y410 4:4:4 (struct rgb444_caps.avc_y410, obs-qsv-test.cpp) and
+ * obs_module_load logs the verdict, so the gate can compare the offer with the probe in one session.
+ * The reason it can only be false is that the MFX API exposes no 4:4:4 AVC profile at all
+ * (mfxstructures.h stops at MFX_PROFILE_AVC_HIGH_422, while the HEVC route above needs
+ * MFX_PROFILE_HEVC_REXT). A driver that ever makes that query succeed needs, in one change: this
+ * predicate's AVC arm, valid_format()/obs_qsv_video_info to carry the family to Y410, obs_qsv_create
+ * to accept it, and update_params to name the profile that carries 4:4:4. */
+static bool qsv_444_carrier_supported(enum qsv_codec codec, enum video_format format)
+{
+#ifdef _WIN32
+	struct rgb444_caps caps;
+	rgb444_aggregate_caps(&caps);
+
+	switch (format) {
+	case VIDEO_FORMAT_I444:
+	case VIDEO_FORMAT_Y410:
+	case VIDEO_FORMAT_BGRA:
+	case VIDEO_FORMAT_RGBA:
+	case VIDEO_FORMAT_BGRX:
+	case VIDEO_FORMAT_GBRA:
+	case VIDEO_FORMAT_GBRP:
+	case VIDEO_FORMAT_GBR10:
+	case VIDEO_FORMAT_R10L:
+		if (codec == QSV_CODEC_HEVC)
+			return caps.hevc_y410;
+		return (codec == QSV_CODEC_AVC) && caps.avc_y410;
+	default:
+		return false;
+	}
+#else
+	/* The Y410 carrier is a Windows-only route (its colour conversion shaders are reached from the
+	 * #ifdef _WIN32 block in obs_qsv_video_info_hevc_tex), and the Linux adapter probe never fills
+	 * struct rgb444_caps. Offer and delivery both answer false here, so they cannot disagree on
+	 * either platform. */
+	UNUSED_PARAMETER(codec);
+	UNUSED_PARAMETER(format);
+	return false;
+#endif
 }
 
 static void obs_qsv_defaults_hevc(obs_data_t *settings)
@@ -2154,8 +2235,12 @@ static void *obs_qsv_create(enum qsv_codec codec, obs_data_t *settings, obs_enco
 		break;
 	case VIDEO_FORMAT_Y410:
 		/* 10-bit 4:4:4 -> VP9 Profile 3, allowed on both the texture and non-texture paths when
-		 * runtime capability detection confirmed P3 (spec §27). */
-		if ((codec == QSV_CODEC_HEVC) ||
+		 * runtime capability detection confirmed P3 (spec §27). HEVC's answer is the same kind of
+		 * question asked of the same MFX runtime (struct rgb444_caps.hevc_y410), and it is the one
+		 * predicate the Color Format dropdown and obs_qsv_video_info_hevc_tex already consult - so
+		 * a format that is offered is a format this session can open, and one that the adapter
+		 * refused never reaches here as a request. */
+		if ((codec == QSV_CODEC_HEVC && qsv_444_carrier_supported(QSV_CODEC_HEVC, VIDEO_FORMAT_Y410)) ||
 		    (codec == QSV_CODEC_VP9 && vp9_caps.profile3_y410_10bit)) {
 			obsqsv->params.video_fmt_y410 = true;
 		} else {
@@ -2367,6 +2452,18 @@ static bool obs_qsv_sei(void *data, uint8_t **sei, size_t *size)
 	return true;
 }
 
+/* The delivery table for H.264 on this adapter - and therefore the OFFER, because libobs filters the
+ * standard "Color Format" dropdown by asking obs_qsv_video_info what format it would use for each
+ * candidate (add_encoder_color_properties -> encoder_accepts_format) and keeps only the ones it gets
+ * back unchanged or through a lossless remap. A format named here is a format the user can pick; a
+ * format named nowhere is refused by libobs with its own spoken line, which is what makes an RGB
+ * request on H.264 readable instead of a silent 4:2:0 encode (AGENTS 9.14).
+ *
+ * The 4:4:4 / identity-RGB family is deliberately absent, and not by a table decision alone: the
+ * adapter probe asks MFX for AVC + Y410 4:4:4 on this machine (struct rgb444_caps.avc_y410,
+ * obs-qsv-test.cpp) and obs_module_load logs the verdict - unsupported on every adapter today,
+ * because the MFX API exposes no 4:4:4 AVC profile. The one predicate that reads that answer is
+ * qsv_444_carrier_supported(), and what it would take to turn H.264 RGB on is written there. */
 static inline bool valid_format(enum video_format format)
 {
 	return format == VIDEO_FORMAT_NV12;
@@ -2460,21 +2557,39 @@ static void obs_qsv_video_info_hevc_tex(void *data, struct video_scale_info *inf
 	 * 4:4:4 layout with full support across conversion, staging, readback and the MFX session
 	 * on both the iGPU texture path and the dGPU fallback (obs_qsv_create accepts it regardless
 	 * of useTexAlloc). 8-bit content maps losslessly into the 10-bit container (Main 4:4:4 10). */
-	if (info->format == VIDEO_FORMAT_BGRA) {
-		info->format = VIDEO_FORMAT_Y410;
-		info->range = VIDEO_RANGE_FULL;
-		info->colorspace = VIDEO_CS_SRGB;
-		return;
-	} else if (info->format == VIDEO_FORMAT_I444 || info->format == VIDEO_FORMAT_Y410) {
-		info->format = VIDEO_FORMAT_Y410;
-		return;
-	} else if (info->format == VIDEO_FORMAT_GBR10 || info->format == VIDEO_FORMAT_R10L) {
-		info->format = VIDEO_FORMAT_Y410;
-		info->range = VIDEO_RANGE_FULL;
-		/* Use SRGB for SDR */
-		if (info->colorspace != VIDEO_CS_2100_PQ && info->colorspace != VIDEO_CS_2100_HLG)
+	/* The carrier exists only where the adapter probe answered for it (struct rgb444_caps, probed
+	 * by obs-qsv-test.cpp and asked again by obs_qsv_create): on an adapter that refused the
+	 * Y410/4:4:4 query this route does not run, so the request falls to the plain path at the end of
+	 * the function and libobs speaks the refusal (its "would require a lossy conversion" line in
+	 * obs-encoder.c) instead of encoding 4:2:0 under a card that still shows RGB. libobs filters the
+	 * "Color Format" dropdown by asking THIS callback, so the offer and the delivery keep one owner
+	 * (AGENTS 9.14: the number the user edits is a promise the engine keeps, and a request that
+	 * cannot be honoured is spoken). */
+	if (qsv_444_carrier_supported(QSV_CODEC_HEVC, info->format)) {
+		if (info->format == VIDEO_FORMAT_BGRA || info->format == VIDEO_FORMAT_RGBA ||
+		    info->format == VIDEO_FORMAT_BGRX || info->format == VIDEO_FORMAT_GBRA ||
+		    info->format == VIDEO_FORMAT_GBRP) {
+			/* An 8-bit identity-RGB request - whichever spelling it arrives in, including GBRA, the
+			 * delivery layout a definition or a provider ladder names directly - rides the SAME
+			 * Y410 carrier the 10-bit request already uses. It is not sent to AYUV: the coded-slot
+			 * mapping of AYUV is exactly where this plugin's channels used to land in the wrong
+			 * places, and AYUV has no GPU-conversion/readback support on the dGPU fallback (see the
+			 * block above). 8-bit values map losslessly into the 10-bit container. */
+			info->format = VIDEO_FORMAT_Y410;
+			info->range = VIDEO_RANGE_FULL;
 			info->colorspace = VIDEO_CS_SRGB;
-		return;
+			return;
+		} else if (info->format == VIDEO_FORMAT_I444 || info->format == VIDEO_FORMAT_Y410) {
+			info->format = VIDEO_FORMAT_Y410;
+			return;
+		} else if (info->format == VIDEO_FORMAT_GBR10 || info->format == VIDEO_FORMAT_R10L) {
+			info->format = VIDEO_FORMAT_Y410;
+			info->range = VIDEO_RANGE_FULL;
+			/* Use SRGB for SDR */
+			if (info->colorspace != VIDEO_CS_2100_PQ && info->colorspace != VIDEO_CS_2100_HLG)
+				info->colorspace = VIDEO_CS_SRGB;
+			return;
+		}
 	}
 #endif
 	obs_qsv_video_plus_hdr_info(data, info);
@@ -2963,6 +3078,15 @@ static bool obs_qsv_encode(void *data, struct encoder_frame *frame, struct encod
 		return true; // skip this frame - encoder is transitioning
 	}
 
+	if (obs_encoder_keyframe_requested(obsqsv->encoder)) {
+		if (obs_encoder_is_in_group(obsqsv->encoder)) {
+			info("keyframe request dropped: grouped encoder keeps its shared keyframe grid");
+		} else {
+			info("forcing IDR for a consumer that attached mid-session (pts %lld)", (long long)enc->pts);
+			qsv_encoder_force_idr(obsqsv->context);
+		}
+	}
+
 	if (obs_encoder_has_roi(obsqsv->encoder))
 		obs_qsv_setup_rois(obsqsv);
 
@@ -3069,6 +3193,15 @@ static bool obs_qsv_encode_tex(void *data, struct encoder_texture *tex, int64_t 
 		*next_key = lock_key;
 		*received_packet = false;
 		return true; // skip this frame - encoder is transitioning
+	}
+
+	if (obs_encoder_keyframe_requested(obsqsv->encoder)) {
+		if (obs_encoder_is_in_group(obsqsv->encoder)) {
+			info("keyframe request dropped: grouped encoder keeps its shared keyframe grid");
+		} else {
+			info("forcing IDR for a consumer that attached mid-session (pts %lld)", (long long)pts);
+			qsv_encoder_force_idr(obsqsv->context);
+		}
 	}
 
 	if (obs_encoder_has_roi(obsqsv->encoder))

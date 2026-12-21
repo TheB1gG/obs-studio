@@ -130,6 +130,10 @@ struct nvenc_properties {
 
 	bool adaptive_quantization;
 	bool lookahead;
+	/* NVENC's temporal filtering (the SDK's tfLevel). A codec-config strength, not a rate-control bit: the
+	 * enum names only LEVEL_0 and LEVEL_4, so the property is a checkbox and the value written is 0 or 4.
+	 * Reachable before this only through the hidden opts string (nvenc-opts-parser.c). */
+	bool temporal_filter;
 	bool disable_scenecut;
 	bool repeat_headers;
 	bool force_cuda_tex;
@@ -152,6 +156,11 @@ struct nvenc_data {
 	uint32_t buf_count;
 	int output_delay;
 	int buffers_queued;
+	/* Locks answered NV_ENC_ERR_OUT_OF_MEMORY since the last packet was retrieved. A pipeline
+	 * deeper than the ring is a latency problem while slots remain free, and this counter is
+	 * what bounds those retries so a pipeline that never produces output stays fatal (see
+	 * get_encoded_packet). */
+	uint32_t lock_oom;
 	size_t next_bitstream;
 	size_t cur_bitstream;
 	bool encode_started;
