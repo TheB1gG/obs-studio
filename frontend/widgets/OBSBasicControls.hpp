@@ -5,6 +5,7 @@
 #include <QFrame>
 #include <QPointer>
 #include <QScopedPointer>
+#include <QString>
 
 #include <memory>
 
@@ -53,8 +54,18 @@ public:
 	OBSBasicControls(OBSBasic *main);
 	inline ~OBSBasicControls() {}
 
-	void SetConfigOverridePresetActive(int index);
-	void SetConfigOverridePresetVisible(bool visible);
+	/* The two positions of the live picture-override pair. One value is both the QButtonGroup id and the
+	 * argument of ConfigOverrideModeClicked, so a click and a state read cannot name different modes. */
+	enum LiveShapeMode {
+		Normal = 0,
+		Override = 1,
+	};
+
+	/* The pair mirrors the session's live picture state, which the destinations own: OBSBasic decides all
+	 * three arguments, the widgets only report them (AGENTS 9.2 - the widget is the source of truth for
+	 * what the UI offers, and for nothing else). */
+	void SetConfigOverrideState(bool armed, bool enabled, const QString &stateNote = QString());
+	void SetConfigOverrideVisible(bool visible);
 
 signals:
 	void StreamButtonClicked();
@@ -68,7 +79,7 @@ signals:
 	void VirtualCamConfigButtonClicked();
 	void StudioModeButtonClicked();
 	void SettingsButtonClicked();
-	void ConfigOverridePresetClicked(int index);
+	void ConfigOverrideModeClicked(int mode);
 
 	void StartStreamMenuActionClicked();
 	void StopStreamMenuActionClicked();

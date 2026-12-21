@@ -377,7 +377,7 @@
        </widget>
       </item>
        <item>
-        <layout class="QHBoxLayout" name="configOverridePresetLayout">
+        <layout class="QHBoxLayout" name="configOverrideModeLayout">
          <property name="spacing">
           <number>2</number>
          </property>
@@ -394,9 +394,9 @@
           <number>0</number>
          </property>
          <item>
-          <widget class="QPushButton" name="configOverridePreset1Button">
+          <widget class="QPushButton" name="configOverrideNormalButton">
            <property name="sizePolicy">
-            <sizepolicy hsizetype="Ignored" vsizetype="Fixed">
+            <sizepolicy hsizetype="MinimumExpanding" vsizetype="Fixed">
              <horstretch>0</horstretch>
              <verstretch>0</verstretch>
             </sizepolicy>
@@ -408,10 +408,10 @@
             </size>
            </property>
            <property name="text">
-            <string>Preset 1</string>
+            <string>Normal</string>
            </property>
            <property name="toolTip">
-            <string>Apply config override preset 1</string>
+            <string>Run each definition's normal picture</string>
            </property>
            <property name="checkable">
             <bool>true</bool>
@@ -419,9 +419,9 @@
           </widget>
          </item>
          <item>
-          <widget class="QPushButton" name="configOverrideNoneButton">
+          <widget class="QPushButton" name="configOverrideButton">
            <property name="sizePolicy">
-            <sizepolicy hsizetype="Ignored" vsizetype="Fixed">
+            <sizepolicy hsizetype="MinimumExpanding" vsizetype="Fixed">
              <horstretch>0</horstretch>
              <verstretch>0</verstretch>
             </sizepolicy>
@@ -433,42 +433,16 @@
             </size>
            </property>
            <property name="text">
-            <string>None</string>
+            <string>Res override</string>
            </property>
            <property name="toolTip">
-            <string>Disable config override (default settings, applies on next stream start)</string>
+            <string>Run each definition's override picture</string>
            </property>
            <property name="checkable">
             <bool>true</bool>
            </property>
           </widget>
          </item>
-         <item>
-          <widget class="QPushButton" name="configOverridePreset2Button">
-           <property name="sizePolicy">
-            <sizepolicy hsizetype="Ignored" vsizetype="Fixed">
-             <horstretch>0</horstretch>
-             <verstretch>0</verstretch>
-            </sizepolicy>
-           </property>
-           <property name="minimumSize">
-            <size>
-             <width>0</width>
-             <height>0</height>
-            </size>
-           </property>
-           <property name="text">
-            <string>Preset 2</string>
-           </property>
-           <property name="toolTip">
-            <string>Apply config override preset 2</string>
-           </property>
-           <property name="checkable">
-            <bool>true</bool>
-           </property>
-          </widget>
-         </item>
-
         </layout>
        </item>
 
