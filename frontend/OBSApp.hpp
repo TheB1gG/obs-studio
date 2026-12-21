@@ -60,8 +60,6 @@ private:
 	TextLookup textLookup;
 	QPointer<OBSMainWindow> mainWindow;
 	profiler_name_store_t *profilerNameStore = nullptr;
-	std::vector<UpdateBranch> updateBranches;
-	bool branches_loaded = false;
 
 	bool libobs_initialized = false;
 
@@ -138,7 +136,6 @@ public:
 	bool SetTheme(const QString &name);
 	bool IsThemeDark() const { return currentTheme ? currentTheme->isDark : false; }
 
-	void SetBranchData(const std::string &data);
 	std::vector<UpdateBranch> GetBranches();
 
 	inline lookup_t *GetTextLookup() const { return textLookup; }

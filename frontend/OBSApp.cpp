@@ -19,9 +19,6 @@
 
 #include <components/Multiview.hpp>
 #include <utility/OBSEventFilter.hpp>
-#if defined(_WIN32) || defined(ENABLE_SPARKLE_UPDATER)
-#include <utility/models/branches.hpp>
-#endif
 #include <widgets/OBSBasic.hpp>
 
 #if !defined(_WIN32) && !defined(__APPLE__)
@@ -265,6 +262,13 @@ void OBSApp::InitUserConfigDefaults()
 {
 	config_set_default_bool(userConfig, "General", "ConfirmOnExit", true);
 
+	/* A fresh install - a user config with no [General] Language, which is what portable mode starts
+	 * from - stays on English instead of following the operating system. This fork is built, tested and
+	 * driven headlessly in English, and the language is afterwards whatever the user picks in
+	 * Settings -> General. Set [General] UseSystemLocale=true in global.ini to get the previous
+	 * system-locale behaviour back (see OBSApp::InitLocale). */
+	config_set_default_bool(userConfig, "General", "UseSystemLocale", false);
+
 	config_set_default_string(userConfig, "General", "HotkeyFocusType", "NeverDisableHotkeys");
 
 	config_set_default_bool(userConfig, "BasicWindow", "PreviewEnabled", true);
@@ -299,8 +303,19 @@ void OBSApp::InitUserConfigDefaults()
 
 	config_set_default_bool(userConfig, "BasicWindow", "MediaControlsCountdownTimer", true);
 
-	config_set_default_int(userConfig, "Appearance", "FontScale", 10);
-	config_set_default_int(userConfig, "Appearance", "Density", 1);
+	/* Appearance defaults for this fork. Font scale 8 is the bottom of the slider (the form range is
+	 * 8..12, OBSBasicSettings.ui), i.e. the compact text size the harnesses assert against. Density picks
+	 * the "Classic" choice; its id is documented at the call below. The first attempt here used -1, which
+	 * belongs to no button at all: LoadAppearanceSettings() then finds nothing and the dialog shows the
+	 * form's own checked widget (Normal) - the same failure mode as upstream's default of 1. */
+	config_set_default_int(userConfig, "Appearance", "FontScale", 8);
+	/* Classic, verified: the four density buttons carry the auto-ids -2 (Classic), -3 (Compact),
+	 * -4 (Normal), -5 (Comfortable) - the same four values getPaddingForDensityId() maps to
+	 * 0.25/2/4/6 padding. Confirmed by clicking Classic in the dialog and reading [Appearance] Density
+	 * back: -2. The value -1 belongs to no button, so LoadAppearanceSettings() finds nothing and the form
+	 * falls back to its .ui-checked widget, which is Normal - that is how upstream's default of 1 behaved,
+	 * and it is the mistake this line used to make. */
+	config_set_default_int(userConfig, "Appearance", "Density", -2);
 }
 
 static bool do_mkdir(const char *path)
@@ -621,6 +636,14 @@ bool OBSApp::InitLocale()
 		return true;
 
 	if (!userLocale && defaultLang) {
+		/* Probing the operating system's preferred locales is opt-in in this fork: a fresh install
+		 * (portable mode, or a user config without [General] Language) stays on English, which is the
+		 * language the UI strings and the headless harnesses are written against. Setting
+		 * [General] UseSystemLocale=true in global.ini restores the upstream behaviour; a user who
+		 * picks a language in Settings has a user value and never reaches this branch. */
+		if (!config_get_bool(userConfig, "General", "UseSystemLocale"))
+			return true;
+
 		for (auto &locale_ : GetPreferredLocales()) {
 			if (locale_ == lang)
 				return true;
@@ -662,111 +685,17 @@ bool OBSApp::InitLocale()
 	return true;
 }
 
-#if defined(_WIN32) || defined(ENABLE_SPARKLE_UPDATER)
-void ParseBranchesJson(const std::string &jsonString, vector<UpdateBranch> &out, std::string &error)
-{
-	JsonBranches branches;
-
-	try {
-		nlohmann::json json = nlohmann::json::parse(jsonString);
-		branches = json.get<JsonBranches>();
-	} catch (nlohmann::json::exception &e) {
-		error = e.what();
-		return;
-	}
-
-	for (const JsonBranch &json_branch : branches) {
-#ifdef _WIN32
-		if (!json_branch.windows)
-			continue;
-#elif defined(__APPLE__)
-		if (!json_branch.macos)
-			continue;
-#endif
-
-		UpdateBranch branch = {
-			QString::fromStdString(json_branch.name),
-			QString::fromStdString(json_branch.display_name),
-			QString::fromStdString(json_branch.description),
-			json_branch.enabled,
-			json_branch.visible,
-		};
-		out.push_back(branch);
-	}
-}
-
-bool LoadBranchesFile(vector<UpdateBranch> &out)
-{
-	string error;
-	string branchesText;
-
-	BPtr<char> branchesFilePath = GetAppConfigPathPtr("obs-studio/updates/branches.json");
-
-	QFile branchesFile(branchesFilePath.Get());
-	if (!branchesFile.open(QIODevice::ReadOnly)) {
-		error = "Opening file failed.";
-		goto fail;
-	}
-
-	branchesText = branchesFile.readAll();
-	if (branchesText.empty()) {
-		error = "File empty.";
-		goto fail;
-	}
-
-	ParseBranchesJson(branchesText, out, error);
-	if (error.empty())
-		return !out.empty();
-
-fail:
-	blog(LOG_WARNING, "Loading branches from file failed: %s", error.c_str());
-	return false;
-}
-#endif
-
-void OBSApp::SetBranchData(const string &data)
-{
-#if defined(_WIN32) || defined(ENABLE_SPARKLE_UPDATER)
-	string error;
-	vector<UpdateBranch> result;
-
-	ParseBranchesJson(data, result, error);
-
-	if (!error.empty()) {
-		blog(LOG_WARNING, "Reading branches JSON response failed: %s", error.c_str());
-		return;
-	}
-
-	if (!result.empty())
-		updateBranches = result;
-
-	branches_loaded = true;
-#else
-	UNUSED_PARAMETER(data);
-#endif
-}
-
 std::vector<UpdateBranch> OBSApp::GetBranches()
 {
-	vector<UpdateBranch> out;
-	/* Always ensure the default branch exists */
-	out.push_back(UpdateBranch{"stable", "", "", true, true});
-
-#if defined(_WIN32) || defined(ENABLE_SPARKLE_UPDATER)
-	if (!branches_loaded) {
-		vector<UpdateBranch> result;
-		if (LoadBranchesFile(result))
-			updateBranches = result;
-
-		branches_loaded = true;
-	}
-#endif
-
-	/* Copy additional branches to result (if any) */
-	if (!updateBranches.empty())
-		out.insert(out.end(), updateBranches.begin(), updateBranches.end());
-
-	return out;
+	/* The channels this fork publishes, built in. They used to be a list read
+	 * from obsproject.com/update_studio/branches.json, which meant that a
+	 * server outside this repository decided what a fork build was allowed to
+	 * update to. A channel is added here and as update/<channel>.json in the
+	 * repository, together - never by a server answer. */
+	return {
+		UpdateBranch{QStringLiteral("stable"), QString(), QString(), true, true},
+		UpdateBranch{QStringLiteral("beta"), QString(), QString(), true, true},
+	};
 }
 
 OBSApp::OBSApp(int &argc, char **argv, profiler_name_store_t *store)
@@ -818,6 +747,13 @@ OBSApp::~OBSApp()
 
 	os_inhibit_sleep_set_active(sleepInhibitor, false);
 	os_inhibit_sleep_destroy(sleepInhibitor);
+
+	/* The scene collection's canvases are the one libobs reference this window holds for its whole
+	 * life with no teardown path of its own, and a quit that does not close the window destroys
+	 * this object after obs_shutdown() has already censused them - release them here, while the
+	 * core is still alive (OBSBasic::ReleaseLoadedCanvases; idempotent). */
+	if (auto *main = qobject_cast<OBSBasic *>(mainWindow.data()))
+		main->ReleaseLoadedCanvases();
 
 	if (libobs_initialized)
 		obs_shutdown();
@@ -946,7 +882,6 @@ void OBSApp::AppInit()
 	config_set_default_string(userConfig, "Basic", "ProfileDir", Str("Untitled"));
 	config_set_default_string(userConfig, "Basic", "SceneCollection", Str("Untitled"));
 	config_set_default_string(userConfig, "Basic", "SceneCollectionFile", Str("Untitled"));
-	config_set_default_bool(userConfig, "Basic", "ConfigOnNewProfile", true);
 
 	const std::string_view profileName{config_get_string(userConfig, "Basic", "Profile")};
 
@@ -1111,6 +1046,21 @@ bool OBSApp::OBSInit()
 
 	blog(LOG_INFO, "Qt Version: %s (runtime), %s (compiled)", qVersion(), QT_VERSION_STR);
 	blog(LOG_INFO, "Portable mode: %s", portable_mode ? "true" : "false");
+
+	/* The appearance this session actually runs with, reported where a support log can see it: a
+	 * "the text is tiny / the theme looks wrong" report is answerable from these two lines alone. They
+	 * carry the effective values, i.e. the fork defaults (InitUserConfigDefaults for the language and the
+	 * font scale/density, InitTheme for the style) or whatever Settings -> General/Appearance wrote on top.
+	 * Everything logged before StartupOBS() opens the log file is invisible here, which is why this sits
+	 * after it rather than inside InitLocale()/InitTheme(). */
+	blog(LOG_INFO, "Language: %s%s", locale.c_str(),
+	     config_has_user_value(userConfig, "General", "Language") ? "" : " (default, no user setting)");
+	if (const OBSTheme *sessionTheme = GetTheme()) {
+		blog(LOG_INFO, "Appearance: theme '%s'%s, font scale %d, density %d", QT_TO_UTF8(sessionTheme->id),
+		     config_has_user_value(userConfig, "Appearance", "Theme") ? "" : " (default style)",
+		     (int)config_get_int(userConfig, "Appearance", "FontScale"),
+		     (int)config_get_int(userConfig, "Appearance", "Density"));
+	}
 
 	if (safe_mode) {
 		blog(LOG_WARNING, "Safe Mode enabled.");
