@@ -10,8 +10,10 @@
 
 #include "moc_AuthListener.cpp"
 
-#define LOGO_URL "https://obsproject.com/assets/images/new_icon_small-r.png"
-
+/* Upstream decorated the OAuth completion page with its own logo fetched from
+ * obsproject.com. That page is the localhost redirect a browser panel follows
+ * after handing over a credential: fetching a third party's image to dress it
+ * is egress with no purpose, so the message is the whole page. */
 static const QString serverResponseHeader = QStringLiteral("HTTP/1.0 200 OK\n"
 							   "Connection: close\n"
 							   "Content-Type: text/html; charset=UTF-8\n"
@@ -20,11 +22,7 @@ static const QString serverResponseHeader = QStringLiteral("HTTP/1.0 200 OK\n"
 							   "<html><head><title>OBS Studio"
 							   "</title></head>");
 
-static const QString responseTemplate = "<center>"
-					"<img src=\"" LOGO_URL
-					"\" alt=\"OBS\" class=\"center\"  height=\"60\" width=\"60\">"
-					"</center>"
-					"<center><p style=\"font-family:verdana; font-size:13pt\">%1</p></center>";
+static const QString responseTemplate = "<center><p style=\"font-family:verdana; font-size:13pt\">%1</p></center>";
 
 AuthListener::AuthListener(QObject *parent) : QObject(parent)
 {

@@ -199,7 +199,9 @@ void OAuthStreamKey::OnStreamConfig()
 		return;
 
 	OBSBasic *main = OBSBasic::Get();
-	obs_service_t *service = main->GetService();
+	/* R3: the OAuth key lands on the service the streaming dependents resolve to - the first enabled
+	 * destination's, not the profile's. */
+	obs_service_t *service = main->StreamingDependentService().Get();
 
 	OBSDataAutoRelease settings = obs_service_get_settings(service);
 

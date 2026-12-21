@@ -2,10 +2,14 @@
 
 #include <widgets/OBSBasic.hpp>
 
+#include <util/base.h>
+
 #ifdef BROWSER_AVAILABLE
 #include <browser-panel.hpp>
 #endif
 #include <ui-config.h>
+
+#include <QUrl>
 
 #include "moc_OAuthLogin.cpp"
 
@@ -16,6 +20,22 @@ extern QCefCookieManager *panel_cookies;
 
 OAuthLogin::OAuthLogin(QWidget *parent, const std::string &url, bool token) : QDialog(parent), get_token(token)
 {
+	/* AGENTS 9.14: a request the user cannot see is a request the user cannot
+	 * judge. This dialog is where an account's credential exchange happens, and
+	 * the host it talks to is the OAuth proxy the build was configured with
+	 * (OAUTH_BASE_URL in frontend/CMakeLists.txt) - infrastructure this fork does
+	 * not operate, so its operator can read what happens inside this window. The
+	 * services that open it (Twitch, YouTube, Restream) are compiled out unless
+	 * the build was handed their client ids, so when someone builds them in, this
+	 * is the one line that names who is on the other side of the login. */
+	const QUrl authUrl(QString::fromStdString(url));
+	const QString host = authUrl.host().isEmpty() ? QStringLiteral("an address that could not be parsed")
+						      : authUrl.host();
+	blog(LOG_WARNING,
+	     "oauth: a login window opened against '%s' - the credential exchange of this "
+	     "account runs on that host, which this fork does not operate",
+	     qPrintable(host));
+
 #ifdef BROWSER_AVAILABLE
 	if (!cef) {
 		return;
@@ -51,8 +71,6 @@ OAuthLogin::OAuthLogin(QWidget *parent, const std::string &url, bool token) : QD
 	QVBoxLayout *topLayout = new QVBoxLayout(this);
 	topLayout->addWidget(cefWidget);
 	topLayout->addLayout(bottomLayout);
-#else
-	UNUSED_PARAMETER(url);
 #endif
 }
 
