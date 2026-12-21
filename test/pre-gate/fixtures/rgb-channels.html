@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<!--
+  rgb-channels.html - the patch the channel-order gate (cases/t83-rgb-channel-order.ps1) records.
+
+  Why this file exists: a colour-tag matrix can prove that the container and the bitstream both say gbr/pc, and
+  neither of those readings can see a channel swap. An H.264 stream whose VUI says "identity matrix, full range"
+  decodes to pix_fmt=gbrp whether the bytes carry (R,G,B) or (B,G,R) - and this fork has been bitten by exactly
+  that (obs-qsv11.c's block above obs_qsv_video_info_hevc_tex: channels "stored in the wrong coded positions
+  (scrambled colours)", and a dGPU fallback that delivered a stale buffer and came out "solid green"). So the
+  claim "the definition's GBRA request really delivers red as red" is only answerable by looking at pixels of a
+  KNOWN colour, and the known colour has to come from a surface this app does not draw itself. A browser source
+  is that surface: CEF rasterises these values, OBS encodes them, and the case reads them back off the file.
+
+  Geometry is the addressing scheme, so it is deliberately rigid: a 4x4 grid over the whole viewport, no margins,
+  no padding, no borders, nothing that antialiases at a patch centre. The case computes a patch centre as
+  ((col + 0.5) * W / 4, (row + 0.5) * H / 4) from the DECODED size, so any scaling between the page and the file
+  still lands on the same patch - but a patch that shifts out of its quarter shows up as a red assertion.
+
+  The 16 patches, and the mistake each one is there to catch:
+
+    row 0  pure red / pure green / pure blue / white  - the three channels named by the user's report: an R<->B,
+           R<->G or G<->B permutation moves at least one of the first three by 255 on one channel, and the white
+           catches an alpha or a premultiply mistake (a source painted over black comes out grey).
+    row 1  half red / half green / half blue / black  - the same three permutations at half intensity, where a
+           pipeline that clips or floors (a range mistake, a gamma mistake) behaves differently from full
+           intensity, plus the black patch that catches a stale/never-updated texture as a wrong WHITE reading.
+    row 2  FF8000 / 80FF00 / 0080FF / 8000FF          - deliberately unequal triples: no non-identity channel
+           permutation leaves all four of these within tolerance, so a swap that the pure primaries could hide
+           behind a second mistake (a swap plus a curve) cannot survive all sixteen assertions.
+    row 3  R ramp / G ramp / B ramp / red-green stripes
+           - each ramp runs 0..255 in ONE channel with the other two at 0: sampled at a quarter and three
+             quarters it measures the delivery range numerically (a limited-range delivery puts ~16 and ~235
+             where this wants 0 and 255) and proves the ramp's channel is the one that moved; the 8-pair
+             stripe row is a 4:4:4 resolution claim - under 4:2:0 the red and green columns average into
+             yellow and the anti-correlation collapses, which is how a silent 4:2:0 fallback betrays itself
+             while still tagging itself gbr.
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<title>rgb-channels</title>
+<style>
+  html, body { margin: 0; padding: 0; border: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }
+  #grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    grid-template-rows: repeat(4, 1fr);
+    width: 100vw;
+    height: 100vh;
+  }
+  .p { margin: 0; padding: 0; border: 0; }
+  #rampR { background: linear-gradient(to right, #000000 0%, #ff0000 100%); }
+  #rampG { background: linear-gradient(to right, #000000 0%, #00ff00 100%); }
+  #rampB { background: linear-gradient(to right, #000000 0%, #0000ff 100%); }
+  /* 8 red bars and 8 green bars, each 1/16 of the cell: full chroma resolution on one axis. */
+  #stripes {
+    background: repeating-linear-gradient(to right,
+      #ff0000 0, #ff0000 12.5%,
+      #00ff00 12.5%, #00ff00 25%);
+  }
+</style>
+</head>
+<body>
+<div id="grid">
+  <div class="p" style="background:#ff0000"></div>
+  <div class="p" style="background:#00ff00"></div>
+  <div class="p" style="background:#0000ff"></div>
+  <div class="p" style="background:#ffffff"></div>
+
+  <div class="p" style="background:#800000"></div>
+  <div class="p" style="background:#008000"></div>
+  <div class="p" style="background:#000080"></div>
+  <div class="p" style="background:#000000"></div>
+
+  <div class="p" style="background:#ff8000"></div>
+  <div class="p" style="background:#80ff00"></div>
+  <div class="p" style="background:#0080ff"></div>
+  <div class="p" style="background:#8000ff"></div>
+
+  <div class="p" id="rampR"></div>
+  <div class="p" id="rampG"></div>
+  <div class="p" id="rampB"></div>
+  <div class="p" id="stripes"></div>
+</div>
+</body>
+</html>
