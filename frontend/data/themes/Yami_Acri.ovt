@@ -190,6 +190,24 @@ OBSQTDisplay {
     qproperty-displayBackgroundColor: var(--grey5);
 }
 
+/* Scene Grid: the Acri pair of the rules in Yami.obt, so a grid cell answers to the red palette. */
+
+.list-grid SceneGridList::item:selected {
+    background-color: var(--button_bg_red);
+}
+
+.list-grid SceneGridList::item:checked {
+    background-color: var(--button_bg_red);
+}
+
+.list-grid SceneGridList::item:hover {
+    background-color: var(--button_bg_red_down);
+}
+
+.list-grid SceneGridList::item:selected:hover {
+    background-color: var(--button_bg_red_hover);
+}
+
 #ytEventList QLabel {
     background-color: var(--grey5);
 }

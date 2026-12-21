@@ -162,7 +162,6 @@ QPushButton::menu-indicator {
 OBSBasicSettings {
     qproperty-generalIcon: url(theme:Light/settings/general.svg);
     qproperty-appearanceIcon: url(theme:Light/settings/appearance.svg);
-    qproperty-streamIcon: url(theme:Light/settings/stream.svg);
     qproperty-outputIcon: url(theme:Light/settings/output.svg);
     qproperty-audioIcon: url(theme:Light/settings/audio.svg);
     qproperty-videoIcon: url(theme:Light/settings/video.svg);
