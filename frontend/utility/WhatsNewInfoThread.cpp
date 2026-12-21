@@ -13,16 +13,20 @@
 
 #include "moc_WhatsNewInfoThread.cpp"
 
+/* Fork build: the What's New document is upstream's, describing upstream's
+ * releases and rendered as remote HTML (see frontend/cmake/feature-whatsnew.cmake,
+ * which is OFF by default). The URL stays a compile-time override so an
+ * enablement points at a fork-owned document rather than obsproject.com. */
 #ifndef MAC_WHATSNEW_URL
-#define MAC_WHATSNEW_URL "https://obsproject.com/update_studio/whatsnew.json"
+#define MAC_WHATSNEW_URL "https://raw.githubusercontent.com/TheB1gG/obs-studio/HEAD/update/whatsnew.json"
 #endif
 
 #ifndef WIN_WHATSNEW_URL
-#define WIN_WHATSNEW_URL "https://obsproject.com/update_studio/whatsnew.json"
+#define WIN_WHATSNEW_URL "https://raw.githubusercontent.com/TheB1gG/obs-studio/HEAD/update/whatsnew.json"
 #endif
 
 #ifndef LINUX_WHATSNEW_URL
-#define LINUX_WHATSNEW_URL "https://obsproject.com/update_studio/whatsnew.json"
+#define LINUX_WHATSNEW_URL "https://raw.githubusercontent.com/TheB1gG/obs-studio/HEAD/update/whatsnew.json"
 #endif
 
 #ifdef __APPLE__

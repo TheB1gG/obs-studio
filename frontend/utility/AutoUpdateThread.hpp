@@ -12,13 +12,13 @@ class AutoUpdateThread : public QThread {
 	virtual void run() override;
 
 	void info(const QString &title, const QString &text);
-	int queryUpdate(bool manualUpdate, const char *text_utf8);
-	bool queryRepair();
+	int queryUpdate(bool manualUpdate, const QString &text);
+	void openUrl(const QString &url);
 
 private slots:
 	void infoMsg(const QString &title, const QString &text);
 	int queryUpdateSlot(bool manualUpdate, const QString &text);
-	bool queryRepairSlot();
+	void openUrlSlot(const QString &url);
 
 public:
 	AutoUpdateThread(bool manualUpdate_, bool repairMode_ = false)
