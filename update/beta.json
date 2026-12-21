@@ -1,0 +1,12 @@
+{
+  "channel": "beta",
+  "tag": "31.1.2-beta7",
+  "assets": {
+    "windows-x64": "OBS-Studio-31.1.2-beta7-Windows-x64.zip",
+    "windows-arm64": "OBS-Studio-31.1.2-beta7-Windows-arm64.zip",
+    "macos-apple": "OBS-Studio-31.1.2-beta7-macOS-Apple.dmg",
+    "macos-intel": "OBS-Studio-31.1.2-beta7-macOS-Intel.dmg",
+    "linux-x86_64": "OBS-Studio-31.1.2-beta7-Ubuntu-26.04-x86_64.deb"
+  },
+  "notes": "31.1.2-beta7 is the current pre-release of this fork. Read the release page for what changed in it before installing."
+}

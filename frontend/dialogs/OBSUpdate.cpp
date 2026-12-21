@@ -19,6 +19,11 @@ OBSUpdate::OBSUpdate(QWidget *parent, bool manualUpdate, const QString &text)
 	}
 }
 
+void OBSUpdate::setReleasePageMode()
+{
+	ui->yes->setText(QTStr("Updater.OpenReleasePage"));
+}
+
 void OBSUpdate::on_yes_clicked()
 {
 	done(OBSUpdate::Yes);

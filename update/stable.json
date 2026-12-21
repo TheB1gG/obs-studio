@@ -1,0 +1,6 @@
+{
+  "channel": "stable",
+  "tag": null,
+  "assets": {},
+  "notes": "This fork has not published a final (non-prerelease) release yet, so the stable channel has nothing to offer. Publish one with a tag of the shape 31.1.2, then write its tag and archive names into this file."
+}

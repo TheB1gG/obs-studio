@@ -1,6 +1,12 @@
 include_guard(DIRECTORY)
 
-option(ENABLE_WHATSNEW "Enable WhatsNew dialog" ON)
+# Fork build: the What's New panel renders remote HTML served by upstream
+# (update_studio/whatsnew.json) inside the intro screen, and its content
+# describes upstream's releases rather than this fork's. Disabled by default;
+# an enablement has to point the URL at a fork-owned document first
+# (utility/WhatsNewInfoThread.cpp), and the panel is only worth the CEF cost
+# once somebody maintains that document.
+option(ENABLE_WHATSNEW "Enable WhatsNew dialog" OFF)
 
 if(ENABLE_WHATSNEW AND TARGET OBS::browser-panels)
   if(OS_MACOS)
