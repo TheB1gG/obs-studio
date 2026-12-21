@@ -284,13 +284,15 @@ static inline bool format_conversion_is_lossless(enum video_format from, enum vi
 	/* Texture encoders may remap a requested format onto a different layout whose GPU
 	 * conversion shaders perform a real same-fidelity transform. QSV HEVC delivers all
 	 * 4:4:4 and RGB inputs as Y410: I444 is zero-extended from 8 to 10 bits and converted
-	 * RGB->YUV in-shader; BGRA/GBR10/R10L are repacked raw into the coded samples in GBR
-	 * order (the component order the Identity matrix actually uses) with an Identity-matrix
-	 * VUI. Accept these remaps; the generic rule below would reject
-	 * them (color family and/or bit depth). */
+	 * RGB->YUV in-shader; the RGB family (BGRA/RGBA/BGRX and the identity spellings
+	 * GBRA/GBRP/GBR10/R10L) is repacked raw into the coded samples in GBR order (the component
+	 * order the Identity matrix actually uses) with an Identity-matrix VUI, 8-bit values
+	 * zero-extending into the 10-bit container losslessly. Accept these remaps; the generic
+	 * rule below would reject them (color family and/or bit depth). */
 	if (to == VIDEO_FORMAT_Y410 &&
-	    (from == VIDEO_FORMAT_I444 || from == VIDEO_FORMAT_BGRA || from == VIDEO_FORMAT_GBR10 ||
-	     from == VIDEO_FORMAT_R10L))
+	    (from == VIDEO_FORMAT_I444 || from == VIDEO_FORMAT_BGRA || from == VIDEO_FORMAT_RGBA ||
+	     from == VIDEO_FORMAT_BGRX || from == VIDEO_FORMAT_GBRA || from == VIDEO_FORMAT_GBRP ||
+	     from == VIDEO_FORMAT_GBR10 || from == VIDEO_FORMAT_R10L))
 		return true;
 	if (format_is_yuv(from) != format_is_yuv(to))
 		return false;
@@ -502,6 +504,13 @@ EXPORT double video_output_get_frame_rate(const video_t *video);
 
 EXPORT uint32_t video_output_get_skipped_frames(const video_t *video);
 EXPORT uint32_t video_output_get_total_frames(const video_t *video);
+
+// Frame counters of a single raw connection, identified by callback/param like the divisor setters above: the frames
+// actually handed to that connection and the frames its frame-rate divisor skipped. Delivery-lag skips are not part
+// of this pair - they belong to the mix (video_output_get_skipped_frames), because the video-io thread serves every
+// connection of a mix in one pass, so a frame lost to a full cache was lost by all of its consumers at once.
+EXPORT bool video_output_get_connection_frames(video_t *video, void (*callback)(void *param, struct video_data *frame),
+					       void *param, uint64_t *offered_frames, uint64_t *decimated_frames);
 
 extern void video_output_inc_texture_encoders(video_t *video);
 extern void video_output_dec_texture_encoders(video_t *video);

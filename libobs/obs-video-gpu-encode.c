@@ -84,17 +84,22 @@ static void *gpu_encode_thread(void *data)
 			obs_weak_encoder_t **paired = encoder->paired_encoders.array;
 			size_t num_paired = encoder->paired_encoders.num;
 
+			// The mix drew this texture frame for every encoder bound to it, so count it as offered to
+			// this encoder here - before the gates that hold frames back (group start, paired-audio sync,
+			// pause), which is what the raw path does too: there the connection callback always runs and
+			// the encoder itself decides to drop the frame. The frame-rate-divisor skip below is counted
+			// separately (decimated_frames), never as lag.
+			os_atomic_inc_long(&encoder->offered_frames);
+
 			pkt.timebase_num = encoder->timebase_num * encoder->frame_rate_divisor;
 			pkt.timebase_den = encoder->timebase_den;
 			pkt.encoder = encoder;
 
 			if (encoder->encoder_group && !encoder->start_ts) {
-				struct obs_encoder_group *group = encoder->encoder_group;
-				bool ready = false;
-				pthread_mutex_lock(&group->mutex);
-				ready = group->start_timestamp == timestamp;
-				pthread_mutex_unlock(&group->mutex);
-				if (!ready)
+				/* S2: the same view-aware frame lock as the raw path (obs-encoder.c:
+				 * encoder_frame_ready) - the texture path feeds the same encoders, and a shared
+				 * member is anchored by the group that started it, not by the one that joined. */
+				if (!encoder_frame_ready(encoder, timestamp))
 					continue;
 			}
 
@@ -131,8 +136,12 @@ static void *gpu_encode_thread(void *data)
 			skip = encoder->frame_rate_divisor_counter++;
 			if (encoder->frame_rate_divisor_counter == encoder->frame_rate_divisor)
 				encoder->frame_rate_divisor_counter = 0;
-			if (skip)
+			if (skip) {
+				// Deliberate rate reduction, not a stall: kept apart from the mix-level lag
+				// counters (video_output_inc_texture_skipped_frames()).
+				os_atomic_inc_long(&encoder->decimated_frames);
 				continue;
+			}
 
 			if (!encoder->start_ts)
 				encoder->start_ts = timestamp;

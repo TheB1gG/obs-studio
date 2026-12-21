@@ -398,6 +398,9 @@ struct obs_core_video {
 };
 
 extern void add_ready_encoder_group(obs_encoder_t *encoder);
+/* S2: the view-aware frame lock shared by the raw and the texture delivery paths (obs-encoder.c): an encoder in
+ * several rendition sets is anchored by the sets that own it, and hands frames to the sets that inherited it. */
+extern bool encoder_frame_ready(struct obs_encoder *encoder, uint64_t timestamp);
 
 struct audio_monitor;
 
@@ -1213,6 +1216,13 @@ struct obs_output {
 	audio_t *audio;
 	obs_encoder_t *video_encoders[MAX_OUTPUT_VIDEO_ENCODERS];
 	obs_encoder_t *audio_encoders[MAX_OUTPUT_AUDIO_ENCODERS];
+
+	/* S2: the frame-sync view this output consumes, named by the frontend before the output is started
+	 * (obs_output_set_encoder_group). It travels into every video encoder's callback list at start, so the
+	 * start anchor and the keyframe alignment the muxer checks are this output's - which is what lets the same
+	 * encoder feed two connections whose rendition sets differ. Empty means the encoder's own group, which is
+	 * what every output did before views existed. */
+	struct obs_encoder_group *encoder_group;
 	obs_service_t *service;
 	size_t mixer_mask;
 
@@ -1298,6 +1308,18 @@ struct encoder_callback {
 	bool sent_first_packet;
 	encoded_callback_t new_packet;
 	void *param;
+	/* S2: the frame-sync view (group) this consumer consumes.
+	 *
+	 * One encoder can feed several outputs, and since the encoder pool (frontend/utility/
+	 * MultitrackEncoderPool.cpp) it also feeds several *rendition sets* whose start anchors differ: a
+	 * connection that joined an encoder already running for another does not share that connection's
+	 * start_timestamp, and the keyframe alignment a muxer checks is a property of the consumer reading the
+	 * packet, not of the encoder that produced it. The view travels with the callback, and
+	 * encoder_packet::group carries it to the consumer synchronously.
+	 *
+	 * NULL means "the encoder's own group" - the shape every caller of obs_encoder_start() had before this
+	 * existed, so an output that never names a view behaves exactly as it did. */
+	struct obs_encoder_group *group;
 };
 
 struct obs_encoder_group {
@@ -1309,7 +1331,43 @@ struct obs_encoder_group {
 	DARRAY(struct obs_encoder *) encoders;
 
 	uint32_t num_encoders_started;
+
+	/* S2: how many consumers are **delivering** into this view - one per registered
+	 * encoder_callback that names it (obs-encoder.c: obs_encoder_start_internal), counted inside
+	 * encoder->callbacks_mutex, which send_off_encoder_packet holds across its whole delivery loop.
+	 *
+	 * This is the view's lifetime; num_encoders_started is not. A view whose members are all
+	 * **inherited** (it joined encodes other consumers started, AGENTS 9.16) owns none of them, so
+	 * num_encoders_started reads 0 the moment its own rendition has stopped - while the shared rendition it was
+	 * uploading on is still producing and stamping every packet with this view. The destroy that
+	 * follows frees the mutex that check_encoder_group_keyframe_alignment takes on the encode thread:
+	 * measured 2026-11-26 on a three-destination fan-out, c0000005 at
+	 * w32-pthreads.dll!pthread_mutex_unlock+0x1c, 3 ms after the last stop report of the session. */
+	uint32_t num_encoders_delivering;
+
 	uint64_t start_timestamp;
+
+	/* S2: how many of this group's members the group **owns** - the members that were created into it and
+	 * therefore have to be started before it anchors to a frame. A member that joined while it was already
+	 * encoding for another group is not owned here: its frames are anchored by the owner's start_timestamp,
+	 * and counting it would make readiness unreachable for this view (the frames of its own members would
+	 * be held back by the group gate in receive_video forever). Zero means "the legacy rule": every member
+	 * of the group has to start, which is what it was before shared members existed. */
+	uint32_t num_encoders_own;
+};
+
+/* One (encoder, group) membership: the encoder delivers to this view, and the view says whether the encoder
+ * counts toward its readiness. Kept on the encoder, because an encoder is what outlives a group's users - the
+ * group's own member list holds strong references, and erasing a group has to reach every member's view.
+ *
+ * The array is reserved to this size at encoder creation and never grown past it, so the video thread can walk
+ * an encoder's views while a consumer registers one (obs-encoder.c: init_encoder). */
+#define MAX_ENCODER_VIEWS 32
+
+struct obs_encoder_view {
+	struct obs_encoder_group *group;
+	bool started;   /* counted in group->num_encoders_started by this encoder */
+	bool inherited; /* joined while the encoder was already producing: not counted toward readiness */
 };
 
 struct obs_encoder {
@@ -1373,6 +1431,16 @@ struct obs_encoder {
 	// Number of frames successfully encoded
 	uint32_t encoded_frames;
 
+	// Payload bytes of the packets this encoder produced (per-rendition bitrate in the stats UI).
+	// Read without a lock, like encoded_frames.
+	uint64_t encoded_bytes;
+
+	// Frame counters of the texture (GPU encode) delivery path. The raw path keeps the same pair on its video-io
+	// connection instead, because that is where the frame-rate-divisor gate lives for it (see
+	// video_output_get_connection_frames()). Written on the mix's GPU encode thread, read lock-free.
+	volatile long offered_frames;
+	volatile long decimated_frames;
+
 	/* Regions of interest to prioritize during encoding */
 	pthread_mutex_t roi_mutex;
 	DARRAY(struct obs_encoder_roi) roi;
@@ -1394,6 +1462,13 @@ struct obs_encoder {
 
 	/* track encoders that are part of a gop-aligned multi track group */
 	struct obs_encoder_group *encoder_group;
+	/* S2: every view this encoder delivers to - one per consumer group. `encoder_group` stays the primary
+	 * (first) view, so every path that speaks of "the encoder's group" keeps meaning the group the encoder
+	 * was created into; the views are what a shared encoder's several consumers are. */
+	DARRAY(struct obs_encoder_view) views;
+	/* Raised when a consumer attached while this encoder was already producing and needs an IDR to
+ * start from; consumed by the plugin on its encode thread (see obs_encoder_request_keyframe). */
+	volatile long keyframe_request;
 
 	pthread_mutex_t outputs_mutex;
 	DARRAY(obs_output_t *) outputs;
@@ -1435,6 +1510,15 @@ extern bool obs_encoder_initialize(obs_encoder_t *encoder);
 extern void obs_encoder_shutdown(obs_encoder_t *encoder);
 
 extern void obs_encoder_start(obs_encoder_t *encoder, encoded_callback_t new_packet, void *param);
+/* S2: start an encoder **for a consumer view**: the packets this callback receives belong to `group`, and the
+ * group's start anchor and keyframe alignment - not the encoder's own - are what its consumers measure. NULL
+ * keeps the legacy meaning (the encoder's own group), so an output that never names a view is unchanged.
+ *
+ * A view that joins an encoder already producing for another consumer is registered as inherited: it does not
+ * count toward that group's readiness, because the encoder's frames are anchored by the owner's start
+ * timestamp; libobs' late-attach path (a keyframe request) is what makes the new consumer decodable. */
+extern void obs_encoder_start2(obs_encoder_t *encoder, struct obs_encoder_group *group, encoded_callback_t new_packet,
+			       void *param);
 extern void obs_encoder_stop(obs_encoder_t *encoder, encoded_callback_t new_packet, void *param);
 
 extern void obs_encoder_add_output(struct obs_encoder *encoder, struct obs_output *output);

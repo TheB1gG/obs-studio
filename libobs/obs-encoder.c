@@ -68,6 +68,13 @@ static bool init_encoder(struct obs_encoder *encoder, const char *name, obs_data
 	if (pthread_mutex_init(&encoder->roi_mutex, NULL) != 0)
 		return false;
 
+	/* S2: the views are read by the video thread - the frame lock of a grouped encoder walks them - while a
+	 * consumer registers a new one on its own thread, so the array is reserved once here and never grown past
+	 * that reservation: the pointer the video thread holds cannot move. encoder_add_view refuses a consumer
+	 * past the limit, naming it. */
+	da_init(encoder->views);
+	da_reserve(encoder->views, MAX_ENCODER_VIEWS);
+
 	if (encoder->orig_info.get_defaults) {
 		encoder->orig_info.get_defaults(encoder->context.settings);
 	}
@@ -208,12 +215,14 @@ enum encoder_mix_acquire {
 	MIX_ACQUIRE_FAILED,
 };
 
-/* CPU/raw encoders can be handed already-converted YUV through GPU readback when their
+/* CPU/raw encoders can be handed already-converted frames through GPU readback when their
  * requested delivery format has a GPU conversion path (convert_textures allocated in
  * obs_init_gpu_conversion) plus matching raw staging surfaces. This removes the per-frame
- * CPU swscale color-matrix pass: the GPU converts base->YUV and the encoder reads back the
- * smaller YUV buffer instead of full BGRA. Only planar/semi-planar YUV formats with a GPU
- * conversion are eligible; packed-RGB and alpha formats fall back to CPU swscale. */
+ * CPU swscale color-matrix pass: the GPU converts the base canvas -> target and the encoder
+ * reads back the converted buffer instead of re-converting on the CPU. Eligible formats are
+ * exactly those with a conversion shader + convert texture (see the switch below): the
+ * planar/semi-planar YUV family plus packed RGB (BGRA) and planar RGB (GBRP). Formats without
+ * a GPU conversion fall back to CPU swscale. */
 static bool raw_gpu_conversion_supported(enum video_format format)
 {
 	switch (format) {
@@ -375,6 +384,20 @@ static enum encoder_mix_acquire acquire_encoder_only_mix(struct obs_encoder *enc
 
 		conversion_requested = format != info->format || space != info->colorspace || range != info->range;
 	}
+
+	/* The mix line this function feeds (log_encoder_only_mix_reuse) prints the RESOLVED range name,
+	 * and resolve_video_range() maps VIDEO_RANGE_DEFAULT to Partial for every YUV target - so
+	 * "range: Partial" on a card cannot tell "the user asked for Partial" from "nobody ever decided,
+	 * and the default resolved to Partial". Those look identical in the log and are different bugs:
+	 * the first is the product behaving as configured, the second is a configured value that died on
+	 * the way here. Print the raw enums the decision was made from, beside the base canvas's own
+	 * (AGENTS 9.14: a number the user edits is a promise the engine keeps, and the session has to be
+	 * readable from its log). Debug level: it is one line per encoder, and the info-level line above
+	 * is the one a user reads. */
+	blog(LOG_DEBUG, "Encoder '%s': mix target %s/%d/%d from base %s/%d/%d (preferred format/space/range %d/%d/%d)",
+	     obs_encoder_get_name(encoder), get_video_format_name(format), (int)space, (int)range,
+	     get_video_format_name(info->format), (int)info->colorspace, (int)info->range,
+	     (int)encoder->preferred_format, (int)encoder->preferred_space, (int)encoder->preferred_range);
 
 	/* No-fake-high-fidelity guard: refuse to create a mix whose target format needs MORE
 	 * fidelity than the base canvas actually holds (higher bit depth or finer chroma). Such a
@@ -648,6 +671,26 @@ static bool maybe_pre_bind_texture_mix(struct obs_encoder *encoder)
 	return true;
 }
 
+static void group_view_started(struct obs_encoder_group *group)
+{
+	pthread_mutex_lock(&group->mutex);
+	group->num_encoders_started += 1;
+	pthread_mutex_unlock(&group->mutex);
+}
+
+/* S2: the readiness of a view: the members it **owns**, not the members that joined it while already running
+ * (those are anchored by the group that started them, and this view takes their packets as they come). A view
+ * whose members are all shared owns none: it is ready by definition, needs no anchor, and its consumers are
+ * held to the anchor of the group that encoded the renditions. */
+static bool group_view_ready(struct obs_encoder_group *group)
+{
+	bool ready;
+	pthread_mutex_lock(&group->mutex);
+	ready = (size_t)group->num_encoders_started >= (size_t)group->num_encoders_own;
+	pthread_mutex_unlock(&group->mutex);
+	return ready;
+}
+
 static void add_connection(struct obs_encoder *encoder)
 {
 	if (encoder->info.type == OBS_ENCODER_AUDIO) {
@@ -666,12 +709,29 @@ static void add_connection(struct obs_encoder *encoder)
 		}
 	}
 
-	if (encoder->encoder_group) {
-		pthread_mutex_lock(&encoder->encoder_group->mutex);
-		encoder->encoder_group->num_encoders_started += 1;
-		bool ready = encoder->encoder_group->num_encoders_started >= encoder->encoder_group->encoders.num;
-		pthread_mutex_unlock(&encoder->encoder_group->mutex);
-		if (ready)
+	/* S2: the start count belongs to the view(s) this encoder serves, and only the members a view owns count
+	 * toward the anchor it waits for. A view that joined this encoder while it was already producing was
+	 * registered inherited at start and is not counted, so the owner's view keeps exactly the arithmetic it
+	 * had before sharing existed - and the joining view, whose members are the shared set, becomes ready on
+	 * the members it created. */
+	for (size_t i = 0; i < encoder->views.num; i++) {
+		struct obs_encoder_view *view = &encoder->views.array[i];
+		if (view->inherited || view->started)
+			continue;
+		view->started = true;
+		group_view_started(view->group);
+		if (group_view_ready(view->group))
+			add_ready_encoder_group(encoder);
+	}
+
+	if (encoder->encoder_group && encoder->views.num == 0) {
+		/* Unreachable by construction: obs_encoder_set_group registers the view of the group it names.
+		 * Kept as the arithmetic of the code before views, with the line to prove it never runs. */
+		blog(LOG_WARNING, "obs-encoder: encoder '%s' has a group and no view - the view registration "
+				  "was skipped",
+		     encoder->context.name);
+		group_view_started(encoder->encoder_group);
+		if (group_view_ready(encoder->encoder_group))
 			add_ready_encoder_group(encoder);
 	}
 
@@ -679,6 +739,173 @@ static void add_connection(struct obs_encoder *encoder)
 }
 
 void obs_encoder_group_actually_destroy(obs_encoder_group_t *group);
+
+/* S2: a consumer began delivering into this view (obs_encoder_start_internal registers the callback
+ * that names it). Called with encoder->callbacks_mutex held, the lock send_off_encoder_packet holds
+ * across the delivery loop, so the lock order callbacks_mutex -> group->mutex is the only one this
+ * count is ever taken in - and no path in libobs takes callbacks_mutex while holding a group's
+ * mutex, which is what keeps the pair free of inversion. */
+static void group_view_delivering(struct obs_encoder_group *group)
+{
+	pthread_mutex_lock(&group->mutex);
+	group->num_encoders_delivering += 1;
+	pthread_mutex_unlock(&group->mutex);
+}
+
+/* S2: one consumer stopped delivering into this view. If the view was asked to die while deliveries
+ * were still live (obs_encoder_group_destroy sets destroy_on_stop), this is the point where the last
+ * packet that could name it has been handed over, so free it here - on the thread that stopped the
+ * consumer, with the group's mutex held as obs_encoder_group_actually_destroy requires.
+ *
+ * Why it is safe to free here:
+ *   - the encode thread: the callback was erased under encoder->callbacks_mutex, the lock the whole
+ *     delivery loop runs under, so no delivery on this view can be in flight or start now;
+ *   - the video thread: encoder_frame_ready locks only the **owned** views of an encoder, and an
+ *     owned view is not eligible while num_encoders_started is non-zero - the count its connection
+ *     keeps up until remove_connection has torn that connection down.
+ *
+ * The 2026-11-26 crash (crash report "Crash 2026-11-26 07-47-33.txt": c0000005 at
+ * w32-pthreads.dll!pthread_mutex_unlock+0x1c from check_encoder_group_keyframe_alignment) is the
+ * shape this closes: a shared rendition's producer outlived the joining view, whose destroy had been
+ * granted on the strength of a start count that never included it. */
+static void group_view_undelivered(struct obs_encoder *encoder, struct obs_encoder_group *group)
+{
+	if (!group)
+		return;
+
+	bool destroy = false;
+
+	pthread_mutex_lock(&group->mutex);
+	if (group->num_encoders_delivering)
+		group->num_encoders_delivering -= 1;
+	if (group->destroy_on_stop && group->num_encoders_started == 0 && group->num_encoders_delivering == 0)
+		destroy = true;
+	pthread_mutex_unlock(&group->mutex);
+
+	if (!destroy)
+		return;
+
+	blog(LOG_DEBUG, "obs-encoder: rendition set of encoder '%s' destroyed once its last consumer "
+		       "stopped delivering to it",
+	     encoder->context.name);
+
+	pthread_mutex_lock(&group->mutex);
+	obs_encoder_group_actually_destroy(group);
+}
+
+
+/* S2: the view bookkeeping. A view is one (encoder, group) membership: the encoder delivers its packets to
+ * that group's consumers, and `inherited` says whether the encoder counts toward the group's readiness. */
+static struct obs_encoder_view *encoder_find_view(struct obs_encoder *encoder, struct obs_encoder_group *group)
+{
+	for (size_t i = 0; i < encoder->views.num; i++) {
+		if (encoder->views.array[i].group == group)
+			return &encoder->views.array[i];
+	}
+	return NULL;
+}
+
+/* Registers `group` as a view of this encoder. `inherited` is set by the caller when the encoder was already
+ * producing for another consumer, in which case the member is not counted toward the group's readiness. The
+ * first view registered becomes the encoder's primary group, which is what `encoder_group` has always named. */
+static struct obs_encoder_view *encoder_add_view(struct obs_encoder *encoder, struct obs_encoder_group *group,
+						 bool inherited)
+{
+	if (!group)
+		return NULL;
+
+	struct obs_encoder_view *view = encoder_find_view(encoder, group);
+	if (view)
+		return view;
+
+	if (encoder->views.num >= MAX_ENCODER_VIEWS) {
+		blog(LOG_WARNING, "obs_encoder: encoder '%s' cannot take view %u of a group - %d consumers is the "
+				  "reservation made at creation, and growing past it would move the array the "
+				  "video thread walks",
+		     encoder->context.name, (uint32_t)encoder->views.num + 1, MAX_ENCODER_VIEWS);
+		return NULL;
+	}
+
+	struct obs_encoder_view new_view = {group, false, inherited};
+	da_push_back(encoder->views, &new_view);
+	view = &encoder->views.array[encoder->views.num - 1];
+
+	if (!inherited) {
+		pthread_mutex_lock(&group->mutex);
+		group->num_encoders_own += 1;
+		pthread_mutex_unlock(&group->mutex);
+	}
+
+	if (!encoder->encoder_group)
+		encoder->encoder_group = group;
+
+	return view;
+}
+
+/* S2: register the view that a **consumer's start** creates, together with the membership the group's own
+ * bookkeeping needs.
+ *
+ * The erase loop in obs_encoder_group_actually_destroy walks group->encoders to take the group out of every
+ * member's view list. A view created by encoder_add_view alone - which is what obs_encoder_start_internal did
+ * for a consumer that joins an encoder already producing - leaves the encoder holding a view of a group that does
+ * not know it. The group is then freed with that view still referenced, and the last stop of the group's next
+ * member walks the encoder's view list, locks the freed group's mutex and dies in the heap: measured 2026-11-24,
+ * c0000005 at obs_encoder_group_actually_destroy+0xf1 called from obs_encoder_stop, with three destinations
+ * uploading on two shared encoders, on the quit of every sharing gate (exit code 5, a crash report each run).
+ *
+ * The membership costs the group one reference, released by its destroy path exactly like the members registered
+ * through obs_encoder_set_group and obs_encoder_group_add_shared. It changes no readiness arithmetic: that reads
+ * num_encoders_started against num_encoders_own (group_view_ready), never the member count.
+ */
+static bool encoder_add_start_view(struct obs_encoder *encoder, struct obs_encoder_group *group, bool inherited)
+{
+	if (!group)
+		return true; /* the consumer named no view: the encoder's own group is the view, as before */
+
+	if (encoder_find_view(encoder, group))
+		return true; /* the view exists already: the same consumer starting again */
+
+	pthread_mutex_lock(&group->mutex);
+	obs_encoder_t *ref = obs_encoder_get_ref(encoder);
+	if (!ref) {
+		pthread_mutex_unlock(&group->mutex);
+		return false;
+	}
+	da_push_back(group->encoders, &ref);
+	pthread_mutex_unlock(&group->mutex);
+
+	if (!encoder_add_view(encoder, group, inherited)) {
+		pthread_mutex_lock(&group->mutex);
+		da_erase_item(group->encoders, &ref);
+		pthread_mutex_unlock(&group->mutex);
+		obs_encoder_release(ref);
+		return false;
+	}
+
+	return true;
+}
+
+/* Drops one view, undoing the ownership count. The caller holds what it needs to; the group's own destroy path
+ * clears the views of every member it holds. */
+static void encoder_drop_view(struct obs_encoder *encoder, struct obs_encoder_group *group)
+{
+	for (size_t i = 0; i < encoder->views.num; i++) {
+		if (encoder->views.array[i].group != group)
+			continue;
+		const bool owned = !encoder->views.array[i].inherited;
+		da_erase(encoder->views, i);
+		if (owned) {
+			pthread_mutex_lock(&group->mutex);
+			if (group->num_encoders_own)
+				group->num_encoders_own -= 1;
+			pthread_mutex_unlock(&group->mutex);
+		}
+		if (encoder->encoder_group == group)
+			encoder->encoder_group = encoder->views.num ? encoder->views.array[0].group : NULL;
+		return;
+	}
+}
+
 static void remove_connection(struct obs_encoder *encoder, bool shutdown)
 {
 	if (encoder->info.type == OBS_ENCODER_AUDIO) {
@@ -691,10 +918,30 @@ static void remove_connection(struct obs_encoder *encoder, bool shutdown)
 		}
 	}
 
-	if (encoder->encoder_group) {
+	/* S2: the stop count belongs to the view(s) that counted this encoder in, and each of those resets its
+	 * own anchor when its last started member leaves. A view that inherited the encoder never counted it, so
+	 * its anchor belongs to its own members and is untouched here - which is what keeps a shared encoder's
+	 * stopping from resetting the anchor of a group that is still streaming on it. */
+	for (size_t i = 0; i < encoder->views.num; i++) {
+		struct obs_encoder_view *view = &encoder->views.array[i];
+		if (!view->started)
+			continue;
+		view->started = false;
+		pthread_mutex_lock(&view->group->mutex);
+		if (view->group->num_encoders_started) {
+			if (--view->group->num_encoders_started == 0)
+				view->group->start_timestamp = 0;
+		}
+		pthread_mutex_unlock(&view->group->mutex);
+	}
+
+	if (encoder->encoder_group && encoder->views.num == 0) {
+		/* The pre-view shape, kept for the case add_connection names: no view, one group. */
 		pthread_mutex_lock(&encoder->encoder_group->mutex);
-		if (--encoder->encoder_group->num_encoders_started == 0)
-			encoder->encoder_group->start_timestamp = 0;
+		if (encoder->encoder_group->num_encoders_started) {
+			if (--encoder->encoder_group->num_encoders_started == 0)
+				encoder->encoder_group->start_timestamp = 0;
+		}
 		pthread_mutex_unlock(&encoder->encoder_group->mutex);
 	}
 
@@ -741,6 +988,7 @@ void obs_encoder_destroy(obs_encoder_t *encoder)
 		if (encoder->context.data)
 			encoder->info.destroy(encoder->context.data);
 		da_free(encoder->callbacks);
+		da_free(encoder->views); /* S2: reserved at creation, so it has an allocation to free */
 		da_free(encoder->roi);
 		da_free(encoder->encoder_packet_times);
 		pthread_mutex_destroy(&encoder->init_mutex);
@@ -824,6 +1072,19 @@ static enum video_format color_format_name_to_enum(const char *name)
 		return VIDEO_FORMAT_Y410;
 	if (astrcmpi(name, "BGRA") == 0)
 		return VIDEO_FORMAT_BGRA;
+	/* GBRA is the 8-bit identity-RGB TEXTURE layout: acquire_encoder_only_mix() remaps an RGB
+	 * preference to it (its "BGRA->GBRA" comment), video_format_texture_supported() accepts it
+	 * through gs_ayuv_available(), nvenc-d3d11.c maps it to DXGI_FORMAT_AYUV, and obs-nvenc's
+	 * nvenc_identity_rgb_active() plus this fork's container writers all key the identity VUI/colr box
+	 * on it. It was missing here while GBRP/GBR10/GBRP12 were present, so a definition that named the
+	 * one spelling the RGB encode actually uses parsed to VIDEO_FORMAT_NONE and was dropped in
+	 * silence - the encode came out 4:2:0 tagged bt.709. AYUV is accepted for the same reason (the
+	 * packed carrier a 4:4:4/RGB repack lands on) without joining the dropdown below: unlike GBRA it
+	 * is also a legitimate YUV 4:4:4 carrier, so it belongs in a document, not in a menu. */
+	if (astrcmpi(name, "GBRA") == 0)
+		return VIDEO_FORMAT_GBRA;
+	if (astrcmpi(name, "AYUV") == 0)
+		return VIDEO_FORMAT_AYUV;
 	if (astrcmpi(name, "GBR10") == 0)
 		return VIDEO_FORMAT_GBR10;
 	if (astrcmpi(name, "R10L") == 0)
@@ -842,6 +1103,16 @@ static enum video_format color_format_name_to_enum(const char *name)
 		return VIDEO_FORMAT_GBRP;
 	if (astrcmpi(name, "YUV444P10") == 0)
 		return VIDEO_FORMAT_YUV444P10;
+	/* Accepted here but deliberately absent from color_format_entries below: these three are
+	 * spellings a definition or a provider document can name (EncoderPool's video_formats table maps
+	 * the shape's VIDEO_FORMAT_* names into this same string form), and a name the shape route can
+	 * produce must round-trip through this parser or the settings write is a silent no-op. */
+	if (astrcmpi(name, "I420") == 0)
+		return VIDEO_FORMAT_I420;
+	if (astrcmpi(name, "I010") == 0)
+		return VIDEO_FORMAT_I010;
+	if (astrcmpi(name, "P416") == 0)
+		return VIDEO_FORMAT_P416;
 
 	return VIDEO_FORMAT_NONE;
 }
@@ -868,6 +1139,13 @@ static const struct color_format_entry color_format_entries[] = {
 	{ VIDEO_FORMAT_Y410, "YUV 4:4:4 (10-bit, packed)", "Y410" },
 	{ VIDEO_FORMAT_YUV444P12, "YUV 4:4:4 (12-bit, planar u16)", "YUV444P12" },
 	{ VIDEO_FORMAT_BGRA, "RGB (8-bit)", "BGRA" },
+	/* The texture layout the identity-RGB encode path is built around: an encoder asked for BGRA
+	 * remaps to GBRA (acquire_encoder_only_mix), and offering it by its own name is what lets a
+	 * definition, a provider document or this dropdown request the identity RGB encode directly
+	 * instead of relying on the remap. The dropdown is capability-filtered (encoder_accepts_format
+	 * asks the encoder's get_video_info), so it appears only for the
+	 * encoders that can actually be fed it. */
+	{ VIDEO_FORMAT_GBRA, "RGB (8-bit, GBRA)", "GBRA" },
 	{ VIDEO_FORMAT_GBRP, "RGB (8-bit, planar)", "GBRP" },
 	{ VIDEO_FORMAT_GBR10, "RGB (10-bit)", "GBR10" },
 	{ VIDEO_FORMAT_R10P, "RGB (10-bit, planar)", "R10P" },
@@ -896,6 +1174,37 @@ static bool encoder_accepts_format(const struct obs_encoder_info *ei, enum video
 	return format_conversion_is_lossless(candidate, info.format);
 }
 
+/* The first entry of the two colour lists means "nobody chose a colour - follow the video mode", and its
+ * DATA has to stay the enum's DEFAULT member: that number is what keeps the encode on the video mode, and a
+ * concrete value written here would record a decision the user never made and pin it past the next
+ * video-mode change (AGENTS 9.20: a registered default is a display as well as a value; AGENTS 9.14: the
+ * number the user sees is the number the engine keeps).
+ *
+ * What the row used to say was only "Default (the video mode's)" - a phrase that sends the reader somewhere
+ * else to find out what they are getting, which is the class AGENTS 9.20 was written about: the form displayed
+ * a non-answer while the encode had a definite one. The label now names the value the row really resolves to,
+ * with "(default)" behind it. The words are the ones this app already prints for that value -
+ * get_video_colorspace_name() from media-io/video-io.h, the helper the reset log line in obs.c uses - and the
+ * range spelled exactly as the plain entry below it spells it, so the combo, the Video tab and the session log
+ * cannot disagree by a spelling, and the two rows read as one value with two lifetimes: the "(default)" row
+ * follows the video mode, the plain row fixes it.
+ *
+ * With no video mode to read (a form built before reset_video, or a canvas with no mix) the row keeps the old
+ * wording instead of inventing a value: a fallback is a string, not a guess. */
+static void add_encoder_color_default_entry(obs_property_t *p, const char *resolved_name, long long value)
+{
+	char label[128];
+
+	if (resolved_name)
+		snprintf(label, sizeof(label), "%s (default)", resolved_name);
+	else
+		snprintf(label, sizeof(label), "%s", "Default (the video mode's)");
+
+	/* insert_item() bstrdup()s the name (obs-properties.c), so the list owns its copy and this stack
+	 * buffer is not a borrowed pointer outliving its frame. */
+	obs_property_list_add_int(p, label, value);
+}
+
 /* Adds the generic Color Format / Color Space / Color Range dropdowns to a video encoder's property
  * tree so they are available for every video encoder in Advanced Output Mode. Encoders that already
  * expose their own controls (e.g. x264/x265) keep theirs: each control is only added when the
@@ -907,9 +1216,16 @@ static void add_encoder_color_properties(obs_properties_t *props, const struct o
 {
 	obs_property_t *p;
 	const bool is_texture = ei && (ei->caps & OBS_ENCODER_CAP_PASS_TEXTURE) != 0;
+	struct obs_video_info ovi;
+	bool have_video_mode;
 
 	if (!props || !ei)
 		return;
+
+	/* The video mode is the thing a "default" colour defers to, so it is the thing the row has to name.
+	 * obs_get_video_info() hands back the main canvas's active mix (obs.c), i.e. exactly the values
+	 * apply_encoder_color_settings() leaves standing when an encoder names nothing. */
+	have_video_mode = obs_get_video_info(&ovi);
 
 	if (!obs_properties_get(props, "color_format")) {
 		size_t i;
@@ -940,6 +1256,13 @@ static void add_encoder_color_properties(obs_properties_t *props, const struct o
 	if (!obs_properties_get(props, "color_space")) {
 		p = obs_properties_add_list(props, "color_space", "Color Space", OBS_COMBO_TYPE_LIST,
 					    OBS_COMBO_FORMAT_INT);
+		/* The "(Default)" entry is what makes "follow the video mode" a choice the user can
+		 * actually make (§9.2: a value the card does not render is a value that cannot be
+		 * set). Without it the first entry of the list - 709 / Partial - is what a form shows,
+		 * and libobs reads that as nobody chose anything, so the display and the behaviour
+		 * disagreed by one entry. With it, the row now also says which value it stands for. */
+		add_encoder_color_default_entry(p, have_video_mode ? get_video_colorspace_name(ovi.colorspace) : NULL,
+						(long long)VIDEO_CS_DEFAULT);
 		obs_property_list_add_int(p, "Rec. 709", (long long)VIDEO_CS_709);
 		obs_property_list_add_int(p, "Rec. 601", (long long)VIDEO_CS_601);
 		obs_property_list_add_int(p, "sRGB", (long long)VIDEO_CS_SRGB);
@@ -950,6 +1273,20 @@ static void add_encoder_color_properties(obs_properties_t *props, const struct o
 	if (!obs_properties_get(props, "color_range")) {
 		p = obs_properties_add_list(props, "color_range", "Color Range", OBS_COMBO_TYPE_LIST,
 					    OBS_COMBO_FORMAT_INT);
+		/* The range is named only when the video mode actually decided it. When the mode itself
+		 * carries VIDEO_RANGE_DEFAULT, what the encode gets is decided downstream by the mix that
+		 * feeds THIS encoder (acquire_encoder_only_mix), and this function has no encoder in scope:
+		 * resolving it off ovi.output_format would be wrong here in particular, because this fork
+		 * renders the base canvas as a high-fidelity RGBA16F master (see the header of
+		 * add_encoder_color_properties), so the base's format says nothing about the YUV delivery.
+		 * A profile that names no range therefore keeps the old wording rather than being shown a
+		 * range the encoder may not carry - and a normal profile does name one, because the Video
+		 * tab's own default is Limited, so this is the rare legacy state, not the everyday one. */
+		add_encoder_color_default_entry(
+			p, (have_video_mode && ovi.range != VIDEO_RANGE_DEFAULT)
+				   ? (ovi.range == VIDEO_RANGE_FULL ? "Full" : "Partial (Limited)")
+				   : NULL,
+			(long long)VIDEO_RANGE_DEFAULT);
 		obs_property_list_add_int(p, "Partial (Limited)", (long long)VIDEO_RANGE_PARTIAL);
 		obs_property_list_add_int(p, "Full", (long long)VIDEO_RANGE_FULL);
 	}
@@ -964,8 +1301,6 @@ static void apply_encoder_color_settings(obs_encoder_t *encoder)
 {
 	obs_data_t *settings;
 	const char *fmt_name;
-	long long cs;
-	long long rg;
 
 	if (!encoder || encoder->info.type != OBS_ENCODER_VIDEO)
 		return;
@@ -977,17 +1312,51 @@ static void apply_encoder_color_settings(obs_encoder_t *encoder)
 	fmt_name = obs_data_get_string(settings, "color_format");
 	if (fmt_name && strcmp(fmt_name, "Default") != 0) {
 		enum video_format fmt = color_format_name_to_enum(fmt_name);
-		if (fmt != VIDEO_FORMAT_NONE)
+		if (fmt != VIDEO_FORMAT_NONE) {
 			obs_encoder_set_preferred_video_format(encoder, fmt);
+		} else {
+			/* A name that does not parse used to vanish here: the encoder kept the delivery
+			 * format it had chosen for itself, the encode ran, and nothing in the log said the
+			 * request had been dropped - so a definition asking for RGB produced 4:2:0 tagged
+			 * bt.709 and looked like a tagging bug (measured 2026-12-05 with color_format
+			 * "GBRA", a spelling this parser did not have). AGENTS 9.14: a request that cannot
+			 * be honoured is spoken, on the encoder that could not honour it. */
+			blog(LOG_WARNING,
+			     "Encoder '%s': color_format '%s' is not a format name this build knows - keeping the "
+			     "delivery format the encoder chose (see color_format_entries in obs-encoder.c)",
+			     obs_encoder_get_name(encoder), fmt_name);
+			obs_encoder_set_last_error(
+				encoder,
+				"the requested color format is not a format this build knows; the encoder kept its own "
+				"delivery format");
+		}
 	}
 
-	cs = obs_data_get_int(settings, "color_space");
-	if (cs != (long long)VIDEO_CS_DEFAULT)
-		obs_encoder_set_preferred_color_space(encoder, (enum video_colorspace)cs);
+	/* A plugin's OWN default is not the user's choice, and this test could not tell the two apart.
+	 * obs_data_get_int answers with the value a key WOULD have, defaults included, so comparing it
+	 * against the enum's DEFAULT member says nothing about whether anyone chose it - and both
+	 * obs-nvenc (nvenc-properties.c) and obs-x265/obs-x264 default "color_range" to
+	 * VIDEO_RANGE_PARTIAL. Measured 2026-12-06 on a [Video] ColorRange=Full canvas with a recording
+	 * definition that named no range: the encoder published preferred_range = Partial,
+	 * acquire_encoder_only_mix honoured a non-DEFAULT preference over the base canvas and built the
+	 * mix Partial (its own debug line: "mix target P010/2/1 from base RGBA16F/2/2"), and the SPS VUI
+	 * plus the container followed the mix - so the video mode's range never reached the file. Ask
+	 * whether the key was WRITTEN instead: obs_data_set_default_* stores it with user_value false,
+	 * obs_data_set_int (the def pane's shape, a provider ladder row, a hand-written encoders.json)
+	 * with true. AGENTS 9.5 names the sibling of this trap on the config side ("the item exists" is
+	 * not "the user changed it"); this is the obs_data side of the same question, and the same rule
+	 * applies: decide from the value's home, not from the value's resemblance to a sentinel. */
+	if (obs_data_has_user_value(settings, "color_space")) {
+		const long long cs = obs_data_get_int(settings, "color_space");
+		if (cs != (long long)VIDEO_CS_DEFAULT)
+			obs_encoder_set_preferred_color_space(encoder, (enum video_colorspace)cs);
+	}
 
-	rg = obs_data_get_int(settings, "color_range");
-	if (rg != (long long)VIDEO_RANGE_DEFAULT)
-		obs_encoder_set_preferred_range(encoder, (enum video_range_type)rg);
+	if (obs_data_has_user_value(settings, "color_range")) {
+		const long long rg = obs_data_get_int(settings, "color_range");
+		if (rg != (long long)VIDEO_RANGE_DEFAULT)
+			obs_encoder_set_preferred_range(encoder, (enum video_range_type)rg);
+	}
 }
 
 obs_properties_t *obs_get_encoder_properties(const char *id)
@@ -1263,9 +1632,63 @@ void pause_reset(struct pause_data *pause)
 	pthread_mutex_unlock(&pause->mutex);
 }
 
-static inline void obs_encoder_start_internal(obs_encoder_t *encoder, encoded_callback_t new_packet, void *param)
+EXPORT void obs_encoder_request_keyframe(obs_encoder_t *encoder)
 {
-	struct encoder_callback cb = {false, new_packet, param};
+	if (!obs_encoder_valid(encoder, "obs_encoder_request_keyframe"))
+		return;
+	if (encoder->info.type != OBS_ENCODER_VIDEO)
+		return;
+
+	os_atomic_set_long(&encoder->keyframe_request, 1);
+}
+
+EXPORT bool obs_encoder_keyframe_requested(obs_encoder_t *encoder)
+{
+	if (!obs_encoder_valid(encoder, "obs_encoder_keyframe_requested"))
+		return false;
+
+	/* Exchange rather than load-then-store: a request can be raised while the encode thread
+	 * consumes one, and every request belongs to exactly one frame.
+	 */
+	return os_atomic_set_long(&encoder->keyframe_request, 0) != 0;
+}
+
+/* S2: does another consumer's view already **own** this encoder, and is that view not `group`?
+ *
+ * Ownership of an encoder's frame anchor follows **creation**, never start order: obs_encoder_set_group
+ * registers the creating consumer's view as the owner (that view counts the member toward the anchor its
+ * output waits for), and every other consumer joins it as an **inherited** view - the one that starts it as
+ * well as the ones that attach while it produces. An inherited view demands no anchor of its own: its
+ * frames are the owner's, and libobs' keyframe request is what makes a late joiner decodable.
+ *
+ * The start path used to answer this by the order the encoders were started in (inherited = !first), and
+ * with a shared ladder rendition the two orders differ: the creator registered its view at creation (own += 1)
+ * and the first starter registered a **second owner view** of the same encoder. encoder_frame_ready then
+ * demanded of every frame `timestamp == creator_group->start_timestamp` **and** `timestamp ==
+ * starter_group->start_timestamp`. Each anchor is the video thread's clock of the tick on which that
+ * consumer's view completed, and a fan-out's starts span seconds - no frame can equal both - so those
+ * encoders received nothing for the life of the session. Measured 2026-11-26 on a three-destination
+ * multitrack session whose ladder overrides made an extra destination the creator of renditions the primary
+ * started first: all three connections closed with "Total frames output: 0" after 48 minutes while the
+ * video thread rendered 174890 frames beside them, and the process sat at 0.73 cores across 31 threads
+ * (log 2026-11-26 14-19-46). Sessions without ladder overrides hid it: one consumer created every rendition, so
+ * every other consumer's view was inherited and each encoder had exactly one owner view.
+ */
+static bool encoder_owned_by_other_view(struct obs_encoder *encoder, struct obs_encoder_group *group)
+{
+	for (size_t i = 0; i < encoder->views.num; i++) {
+		if (encoder->views.array[i].group == group)
+			return false; /* this consumer already has a view here: the start re-registers it */
+		if (!encoder->views.array[i].inherited)
+			return true;
+	}
+	return false;
+}
+
+static inline void obs_encoder_start_internal(obs_encoder_t *encoder, struct obs_encoder_group *group,
+					      encoded_callback_t new_packet, void *param)
+{
+	struct encoder_callback cb = {false, new_packet, param, group};
 	bool first = false;
 
 	if (!encoder->context.data || !encoder->media)
@@ -1276,16 +1699,60 @@ static inline void obs_encoder_start_internal(obs_encoder_t *encoder, encoded_ca
 	first = (encoder->callbacks.num == 0);
 
 	size_t idx = get_callback_idx(encoder, new_packet, param);
-	if (idx == DARRAY_INVALID)
+	if (idx == DARRAY_INVALID) {
 		da_push_back(encoder->callbacks, &cb);
+		/* S2: this callback is a delivery into `group`, so the view now has one consumer
+		 * producing packets for it. Its lifetime is this count, not the start count: a view
+		 * made of inherited members owns none (obs-internal.h). */
+		if (group)
+			group_view_delivering(group);
+	}
 
 	pthread_mutex_unlock(&encoder->callbacks_mutex);
+
+	/* S2: the consumer's view is registered here, and the owner of that view is the consumer that
+	 * **created** the encoder, not the one that started it first (encoder_owned_by_other_view above). The
+	 * owner's view counts the member toward its group's readiness; every other consumer - the starter
+	 * among them - inherits the view and has its frames anchored by the owner, with libobs' keyframe
+	 * request below what makes a joiner decodable. `first` still decides add_connection: the encode itself
+	 * begins with the first callback attached. The registration takes the group's membership with it, so
+	 * the group's destroy path clears this view (encoder_add_start_view). */
+	const bool owns_view = first && !encoder_owned_by_other_view(encoder, group);
+	if (!encoder_add_start_view(encoder, group, !owns_view))
+		blog(LOG_WARNING, "obs-encoder: encoder '%s' could not register its start view on the group it "
+				  "was started on",
+		     encoder->context.name);
+
+	/* A second output attaching to an encoder that is already encoding: the packet gate in
+	 * send_first_video_packet() holds back every packet until this callback has seen a
+	 * keyframe, so without a forced IDR the new consumer gets nothing decodable until the
+	 * next GOP boundary, while the consumers already attached keep streaming.
+	 *
+	 * The request is a *request*, and measuring it (2026-11-24, a destination joining a running
+	 * multitrack encode, on x264 with keyint_sec and on NVENC): the consumers already uploading saw **no
+	 * off-grid keyframe** - the encoder kept its grid (x264's keyint_min spacing, NVENC's force_intra_frame
+	 * is intra, not IDR) - and the joining consumer's first packet was that encoder's next grid keyframe.
+	 * So the gate, not the request, is what places a join on the grid; the request only shortens the wait
+	 * on an encoder that honours it. Audio takes no keyframe at all (obs_encoder_request_keyframe returns
+	 * early for a non-video encoder), so the line names what was actually asked.
+	 */
+	if (!first && encoder_active(encoder)) {
+		const bool video = encoder->info.type == OBS_ENCODER_VIDEO;
+		blog(LOG_INFO, "Encoder '%s': output attached while encoding is running%s", obs_encoder_get_name(encoder),
+		     video ? ", requesting a keyframe" : "");
+		if (video)
+			obs_encoder_request_keyframe(encoder);
+	}
 
 	if (first) {
 		os_atomic_set_bool(&encoder->paused, false);
 		pause_reset(&encoder->pause);
 
 		encoder->cur_pts = 0;
+		/* A fresh context emits an IDR as its first packet: drop a request left over from a
+		 * previous session so it cannot fire on the first frames of this one.
+		 */
+		os_atomic_set_long(&encoder->keyframe_request, 0);
 		// A fresh stream starts clean: drop any divisor change staged mid-stream so it is not re-applied on top
 		// of the rate already configured for this start.
 		encoder->pending_frame_rate_divisor = 0;
@@ -1302,7 +1769,23 @@ void obs_encoder_start(obs_encoder_t *encoder, encoded_callback_t new_packet, vo
 		return;
 
 	pthread_mutex_lock(&encoder->init_mutex);
-	obs_encoder_start_internal(encoder, new_packet, param);
+	/* S2: the legacy caller names no view, so the encoder's own group is the view - exactly the arithmetic
+	 * this function always had. */
+	obs_encoder_start_internal(encoder, encoder->encoder_group, new_packet, param);
+	pthread_mutex_unlock(&encoder->init_mutex);
+}
+
+/* S2: start an encoder as a consumer of `group`. See obs-internal.h. */
+void obs_encoder_start2(obs_encoder_t *encoder, struct obs_encoder_group *group, encoded_callback_t new_packet,
+			void *param)
+{
+	if (!obs_encoder_valid(encoder, "obs_encoder_start2"))
+		return;
+	if (!obs_ptr_valid(new_packet, "obs_encoder_start2"))
+		return;
+
+	pthread_mutex_lock(&encoder->init_mutex);
+	obs_encoder_start_internal(encoder, group, new_packet, param);
 	pthread_mutex_unlock(&encoder->init_mutex);
 }
 
@@ -1310,6 +1793,7 @@ void obs_encoder_stop(obs_encoder_t *encoder, encoded_callback_t new_packet, voi
 {
 	bool last = false;
 	size_t idx;
+	struct obs_encoder_group *cb_group = NULL;
 
 	if (!obs_encoder_valid(encoder, "obs_encoder_stop"))
 		return;
@@ -1321,11 +1805,22 @@ void obs_encoder_stop(obs_encoder_t *encoder, encoded_callback_t new_packet, voi
 
 	idx = get_callback_idx(encoder, new_packet, param);
 	if (idx != DARRAY_INVALID) {
+		cb_group = encoder->callbacks.array[idx].group;
 		da_erase(encoder->callbacks, idx);
 		last = (encoder->callbacks.num == 0);
 	}
 
 	pthread_mutex_unlock(&encoder->callbacks_mutex);
+
+	/* S2: this consumer no longer delivers into the view its callback named. The erase above sits
+	 * inside the lock the whole delivery loop runs under, so the view's delivery count is exact from
+	 * here on - and a view that was asked to die while deliveries were still live is freed on this
+	 * line, which is the point the Stop-click crash of 2026-11-26 needed and did not have: the shared
+	 * rendition its consumers uploaded on was still producing, and the view was freed under it.
+	 *
+	 * It runs before the `last` branch below, so the count of a view whose callback was the last one
+	 * is already settled when that branch asks every view this encoder holds. */
+	group_view_undelivered(encoder, cb_group);
 
 	encoder->encoder_packet_times.num = 0;
 
@@ -1333,16 +1828,29 @@ void obs_encoder_stop(obs_encoder_t *encoder, encoded_callback_t new_packet, voi
 		remove_connection(encoder, true);
 		pthread_mutex_unlock(&encoder->init_mutex);
 
-		struct obs_encoder_group *group = encoder->encoder_group;
+		/* S2: a group is destroyed here when it asked for it (obs_encoder_group_destroy on a started
+		 * group sets destroy_on_stop) and both of its lifetimes have run out: no member it **owns**
+		 * is still started, and no consumer is still delivering into it. The encoder can serve several
+		 * groups, so every view it holds is asked - and the list is copied out first, because
+		 * obs_encoder_group_actually_destroy clears the views of its members. */
+		struct obs_encoder_group *groups[MAX_ENCODER_VIEWS];
+		size_t num_groups = 0;
 
-		/* Destroying the group all the way back here prevents a race
-		 * where destruction of the group can prematurely destroy the
-		 * encoder within internal functions. This is the point where it
-		 * is safe to destroy the group, even if the encoder is then
-		 * also destroyed. */
-		if (group) {
+		for (size_t i = 0; i < encoder->views.num && num_groups < MAX_ENCODER_VIEWS; i++)
+			groups[num_groups++] = encoder->views.array[i].group;
+		if (encoder->encoder_group && encoder->views.num == 0)
+			groups[num_groups++] = encoder->encoder_group;
+
+		for (size_t i = 0; i < num_groups; i++) {
+			struct obs_encoder_group *group = groups[i];
+
+			/* Destroying the group all the way back here prevents a race
+			 * where destruction of the group can prematurely destroy the
+			 * encoder within internal functions. This is the point where it
+			 * is safe to destroy the group, even if the encoder is then
+			 * also destroyed. */
 			pthread_mutex_lock(&group->mutex);
-			if (group->destroy_on_stop && group->num_encoders_started == 0)
+			if (group->destroy_on_stop && group->num_encoders_started == 0 && group->num_encoders_delivering == 0)
 				obs_encoder_group_actually_destroy(group);
 			else
 				pthread_mutex_unlock(&group->mutex);
@@ -1380,6 +1888,39 @@ enum obs_encoder_type obs_get_encoder_type(const char *id)
 uint32_t obs_encoder_get_encoded_frames(const obs_encoder_t *encoder)
 {
 	return obs_encoder_valid(encoder, "obs_output_get_encoded_frames") ? encoder->encoded_frames : 0;
+}
+
+void obs_encoder_get_frame_counters(const obs_encoder_t *encoder, struct obs_encoder_frame_counters *out)
+{
+	if (!out)
+		return;
+
+	memset(out, 0, sizeof(*out));
+
+	if (!obs_encoder_valid(encoder, "obs_encoder_get_frame_counters") ||
+	    encoder->info.type != OBS_ENCODER_VIDEO)
+		return;
+
+	/* The frame counters of the delivery path live on the mix the encoder is fed from -
+	 * encoder->media, not on the fps_override frame-rate-divisor wrapper. */
+	const video_t *mix = encoder->media;
+	if (mix) {
+		out->mix_frames = video_output_get_total_frames(mix);
+		out->mix_lag_skipped = video_output_get_skipped_frames(mix);
+	}
+
+	/* Texture encoders are gated per encoder on the mix's GPU encode thread, raw encoders
+	 * per connection in video-io; both keep the pair where their divisor gate is. */
+	if (gpu_encode_available(encoder)) {
+		out->frames_offered = (uint64_t)os_atomic_load_long(&encoder->offered_frames);
+		out->frames_decimated = (uint64_t)os_atomic_load_long(&encoder->decimated_frames);
+	} else {
+		video_output_get_connection_frames(encoder->media, receive_video, (void *)encoder, &out->frames_offered,
+						   &out->frames_decimated);
+	}
+
+	out->frames_encoded = encoder->encoded_frames;
+	out->encoded_bytes = encoder->encoded_bytes;
 }
 
 /**
@@ -2065,6 +2606,13 @@ static inline void send_packet(struct obs_encoder *encoder, struct encoder_callb
 			       struct encoder_packet_time *packet_time)
 {
 	profile_start(send_packet_name);
+	/* S2: the packet is stamped with the view this callback belongs to, immediately before the consumer is
+	 * called: a shared encoder produces one packet and fans it out to several consumers, and what each of
+	 * them checks - the start anchor, the keyframe alignment of its own rendition set - is a property of its
+	 * view. The stamp travels with copies of the packet (obs_encoder_packet_ref/create_instance), so an
+	 * output that queues packets reads the view it was delivered on, and no consumer reads a value that
+	 * belongs to another: the loop in send_off_encoder_packet sets it per callback. */
+	packet->group = cb->group;
 	/* include SEI in first video packet */
 	if (encoder->info.type == OBS_ENCODER_VIDEO && !cb->sent_first_packet)
 		send_first_video_packet(encoder, cb, packet, packet_time);
@@ -2088,6 +2636,21 @@ void full_stop(struct obs_encoder *encoder)
 		pthread_mutex_unlock(&encoder->outputs_mutex);
 
 		pthread_mutex_lock(&encoder->callbacks_mutex);
+		/* S2: every callback dropped here holds a delivery on its view, and the delivery count is
+		 * what keeps a view from being freed under a producer that still stamps packets with it.
+		 * The force_stop calls above already ran obs_encoder_stop for the outputs that were
+		 * attached normally, so this loop only settles the callbacks that survived them; the
+		 * destroy of a view whose count reaches zero lands in the normal stop path, and a view
+		 * that is never stopped is a consumer the frontend never released (AGENTS 9.16's lease). */
+		for (size_t i = 0; i < encoder->callbacks.num; i++) {
+			struct obs_encoder_group *view = encoder->callbacks.array[i].group;
+			if (!view)
+				continue;
+			pthread_mutex_lock(&view->mutex);
+			if (view->num_encoders_delivering)
+				view->num_encoders_delivering -= 1;
+			pthread_mutex_unlock(&view->mutex);
+		}
 		da_free(encoder->callbacks);
 		pthread_mutex_unlock(&encoder->callbacks_mutex);
 
@@ -2150,9 +2713,11 @@ void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received
 
 		pthread_mutex_unlock(&encoder->callbacks_mutex);
 
-		// Count number of video frames successfully encoded
-		if (pkt->type == OBS_ENCODER_VIDEO)
+		// Count number of video frames successfully encoded, and the payload bytes they produced
+		if (pkt->type == OBS_ENCODER_VIDEO) {
 			encoder->encoded_frames++;
+			encoder->encoded_bytes += pkt->size;
+		}
 	}
 }
 
@@ -2240,6 +2805,32 @@ bool video_pause_check(struct pause_data *pause, uint64_t timestamp)
 	return ignore_frame;
 }
 
+/* S2: the frame lock of a grouped encoder.
+ *
+ * The members of a rendition set start on one frame, and the keyframe grid every consumer of that set counts on
+ * is measured from it - so each view the encoder **owns** demands its group's anchor frame before a single frame
+ * is handed to the encoder. A view that inherited this encoder (it was already producing when that consumer
+ * joined) demands nothing: its anchor belongs to the members it created, and this encoder's frames are anchored
+ * by the group that started it. An encoder with no views is in no group, and every frame goes through. */
+bool encoder_frame_ready(struct obs_encoder *encoder, uint64_t timestamp)
+{
+	for (size_t i = 0; i < encoder->views.num; i++) {
+		struct obs_encoder_view *view = &encoder->views.array[i];
+		if (view->inherited)
+			continue;
+
+		struct obs_encoder_group *group = view->group;
+		bool ready;
+		pthread_mutex_lock(&group->mutex);
+		ready = group->start_timestamp == timestamp;
+		pthread_mutex_unlock(&group->mutex);
+		if (!ready)
+			return false; /* 0 means "not anchored yet": hold the frame back, as before */
+	}
+
+	return true;
+}
+
 static const char *receive_video_name = "receive_video";
 static void receive_video(void *param, struct video_data *frame)
 {
@@ -2249,12 +2840,7 @@ static void receive_video(void *param, struct video_data *frame)
 	struct encoder_frame enc_frame;
 
 	if (encoder->encoder_group && !encoder->start_ts) {
-		struct obs_encoder_group *group = encoder->encoder_group;
-		bool ready = false;
-		pthread_mutex_lock(&group->mutex);
-		ready = group->start_timestamp == frame->timestamp;
-		pthread_mutex_unlock(&group->mutex);
-		if (!ready)
+		if (!encoder_frame_ready(encoder, frame->timestamp))
 			goto wait_for_audio;
 	}
 
@@ -2649,6 +3235,156 @@ enum video_range_type obs_encoder_get_preferred_range(const obs_encoder_t *encod
 	return encoder->preferred_range;
 }
 
+/* ------------------------------------------------------------------------- */
+/* The delivery colour: the single owner of the question every container writer has to
+ * answer the same way (§9.14: one mechanism per computation).
+ *
+ * What the encoder is being FED describes the samples; what it PUBLISHED may be only a
+ * request. A texture encoder's own mix is built by acquire_encoder_only_mix() from the
+ * preferred values when the pipeline can honour them and rebuilt to what the encoder
+ * actually accepts when it cannot - and the plugin then writes its SPS/VUI from that same
+ * mix. Tagging the container from the published values over a refused request therefore
+ * produces one file with two answers: measured 2026-12-05, a definition naming GBRA on
+ * obs_nvenc_hevc_tex drew "requested video format GBRA is not supported for GPU texture
+ * encoding. The encoder requires NV12, which would require a lossy conversion", the mix
+ * came up NV12/Partial, and a writer trusting the wish wrote RGB/full-range tags over a
+ * bitstream saying bt.709/limited. A non-texture encoder has no mix of its own:
+ * obs-x264/obs-x265 convert to planar RGB inside the plugin and republish preferred_* from
+ * what they actually encode, so there the published values are the only witness and are
+ * the truth (the reference encode, D:/obs/2026-12-05_19-10-01.flv, reads h264 High 4:4:4
+ * Predictive / gbrp / pc / gbr with primaries and transfer unspecified).
+ *
+ * The raw-RGB carrier can also be a YUV-shaped box: the remap in acquire_encoder_only_mix
+ * adopts the encoder's texture layout and tags a raw-RGB repack SRGB/full "so libobs
+ * selects the identity conversion", which is what obs-qsv11.c keys its Identity-matrix VUI
+ * on and what nvenc-d3d11.c maps to DXGI_FORMAT_AYUV/Y410. A packed carrier without that
+ * triple is an ordinary 4:4:4 YUV encode and must keep its YUV matrix.
+ */
+
+/* The formats a texture encoder can be actively fed (obs_encoder_video_tex_active answers
+ * for the mix this encoder draws from). */
+static const enum video_format texture_encoder_formats[] = {
+	VIDEO_FORMAT_NV12, VIDEO_FORMAT_P010, VIDEO_FORMAT_GBRA, VIDEO_FORMAT_GBR10,
+	VIDEO_FORMAT_AYUV, VIDEO_FORMAT_Y410, VIDEO_FORMAT_R10L,
+};
+
+static bool encoder_format_is_rgb_family(const enum video_format format)
+{
+	switch (format) {
+	case VIDEO_FORMAT_BGRA:
+	case VIDEO_FORMAT_R10L:
+	case VIDEO_FORMAT_R10P:
+	case VIDEO_FORMAT_GBRP:
+	case VIDEO_FORMAT_GBRP12:
+	case VIDEO_FORMAT_GBR10:
+	case VIDEO_FORMAT_GBRA:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool encoder_is_texture_fed(const obs_encoder_t *encoder)
+{
+	if (!encoder)
+		return false;
+
+	for (size_t i = 0; i < sizeof(texture_encoder_formats) / sizeof(texture_encoder_formats[0]); i++) {
+		if (obs_encoder_video_tex_active(encoder, texture_encoder_formats[i]))
+			return true;
+	}
+
+	return false;
+}
+
+static const struct video_output_info *encoder_delivery_info(const obs_encoder_t *encoder)
+{
+	video_t *video = obs_encoder_video(encoder);
+	return video ? video_output_get_info(video) : NULL;
+}
+
+/* The (format, colorspace, range) triple libobs itself uses as the marker of a raw-RGB
+ * repack onto a packed 4:4:4 carrier. */
+static bool packed_carrier_is_raw_rgb(const struct video_output_info *info)
+{
+	if (!info)
+		return false;
+
+	switch (info->format) {
+	case VIDEO_FORMAT_GBRA:
+	case VIDEO_FORMAT_GBR10:
+	case VIDEO_FORMAT_AYUV:
+	case VIDEO_FORMAT_Y410:
+		return info->colorspace == VIDEO_CS_SRGB && info->range == VIDEO_RANGE_FULL;
+	default:
+		return false;
+	}
+}
+
+bool obs_encoder_is_identity_rgb(const obs_encoder_t *encoder)
+{
+	if (!encoder || encoder->info.type != OBS_ENCODER_VIDEO)
+		return false;
+
+	const struct video_output_info *info = encoder_delivery_info(encoder);
+
+	if (encoder_is_texture_fed(encoder)) {
+		if (obs_encoder_video_tex_active(encoder, VIDEO_FORMAT_GBRA) ||
+		    obs_encoder_video_tex_active(encoder, VIDEO_FORMAT_GBR10))
+			return true;
+		return packed_carrier_is_raw_rgb(info);
+	}
+
+	if (encoder_format_is_rgb_family(encoder->preferred_format))
+		return true;
+
+	return packed_carrier_is_raw_rgb(info);
+}
+
+void obs_encoder_get_delivery_colour(const obs_encoder_t *encoder, enum video_colorspace *space,
+				     enum video_range_type *range, enum video_format *format)
+{
+	if (space)
+		*space = VIDEO_CS_DEFAULT;
+	if (range)
+		*range = VIDEO_RANGE_DEFAULT;
+	if (format)
+		*format = VIDEO_FORMAT_NONE;
+
+	if (!encoder || encoder->info.type != OBS_ENCODER_VIDEO)
+		return;
+
+	const struct video_output_info *info = encoder_delivery_info(encoder);
+
+	if (encoder_is_texture_fed(encoder)) {
+		if (!info)
+			return;
+		if (space)
+			*space = info->colorspace;
+		if (range)
+			*range = info->range;
+		if (format)
+			*format = info->format;
+		return;
+	}
+
+	if (space && encoder->preferred_space != VIDEO_CS_DEFAULT)
+		*space = encoder->preferred_space;
+	if (range && encoder->preferred_range != VIDEO_RANGE_DEFAULT)
+		*range = encoder->preferred_range;
+	if (format && encoder->preferred_format != VIDEO_FORMAT_NONE)
+		*format = encoder->preferred_format;
+
+	if (!info)
+		return;
+	if (space && *space == VIDEO_CS_DEFAULT)
+		*space = info->colorspace;
+	if (range && *range == VIDEO_RANGE_DEFAULT)
+		*range = info->range;
+	if (format && *format == VIDEO_FORMAT_NONE)
+		*format = info->format;
+}
+
 void obs_encoder_release(obs_encoder_t *encoder)
 {
 	if (!encoder)
@@ -2888,6 +3624,9 @@ bool obs_encoder_set_group(obs_encoder_t *encoder, obs_encoder_group_t *group)
 		da_erase_item(old_group->encoders, &encoder);
 		obs_encoder_release(encoder);
 		pthread_mutex_unlock(&old_group->mutex);
+		/* S2: the view goes with the membership, and outside the old group's lock - encoder_drop_view
+		 * takes that lock to un-count the member the group owned. */
+		encoder_drop_view(encoder, old_group);
 	}
 
 	if (!group)
@@ -2910,6 +3649,20 @@ bool obs_encoder_set_group(obs_encoder_t *encoder, obs_encoder_group_t *group)
 	encoder->encoder_group = group;
 
 	pthread_mutex_unlock(&group->mutex);
+
+	/* S2: the view of a member created into a group is an **owned** one - the group's readiness counts it,
+	 * and this is the shape that has always worked that way. Registered outside the group's lock, which
+	 * encoder_add_view takes to count the member. */
+	if (!encoder_add_view(encoder, group, false)) {
+		pthread_mutex_lock(&group->mutex);
+		da_erase_item(group->encoders, &ref);
+		pthread_mutex_unlock(&group->mutex);
+		obs_encoder_release(ref);
+		encoder->encoder_group = encoder->views.num ? encoder->views.array[0].group : NULL;
+		blog(LOG_ERROR, "obs_encoder_set_group: encoder '%s' could not register its view on the group",
+		     obs_encoder_get_name(encoder));
+		return false;
+	}
 
 	return true;
 }
@@ -2938,7 +3691,16 @@ void obs_encoder_group_actually_destroy(obs_encoder_group_t *group)
 {
 	for (size_t i = 0; i < group->encoders.num; i++) {
 		struct obs_encoder *encoder = group->encoders.array[i];
-		encoder->encoder_group = NULL;
+		/* S2: a group's members are its views, so destroying the group takes it out of every member's
+		 * view list. The un-counting that encoder_drop_view does is skipped here on purpose: this
+		 * function runs with the group's mutex held (the caller's contract, unchanged since before
+		 * views) and the group is being freed, so its counts are nobody's to read again. */
+		for (size_t v = encoder->views.num; v > 0; v--) {
+			if (encoder->views.array[v - 1].group == group)
+				da_erase(encoder->views, v - 1);
+		}
+		if (encoder->encoder_group == group)
+			encoder->encoder_group = encoder->views.num ? encoder->views.array[0].group : NULL;
 		obs_encoder_release(encoder);
 	}
 
@@ -2949,6 +3711,59 @@ void obs_encoder_group_actually_destroy(obs_encoder_group_t *group)
 	bfree(group);
 }
 
+/* S2: add an encoder that is already producing to a group that has not started. See obs.h. */
+bool obs_encoder_group_add_shared(obs_encoder_group_t *group, obs_encoder_t *encoder)
+{
+	if (!obs_encoder_valid(encoder, "obs_encoder_group_add_shared"))
+		return false;
+	if (!group)
+		return false;
+
+	if (!obs_encoder_active(encoder)) {
+		blog(LOG_ERROR, "obs_encoder_group_add_shared: encoder '%s' is not active - a member built with "
+				"the group goes in through obs_encoder_set_group",
+		     obs_encoder_get_name(encoder));
+		return false;
+	}
+
+	if (encoder_find_view(encoder, group))
+		return true;
+
+	pthread_mutex_lock(&group->mutex);
+	if (group->num_encoders_started) {
+		pthread_mutex_unlock(&group->mutex);
+		blog(LOG_ERROR, "obs_encoder_group_add_shared: the group of encoder '%s' has started encoders; "
+				"its anchor is settled and a member added now would never start on it",
+		     obs_encoder_get_name(encoder));
+		return false;
+	}
+
+	obs_encoder_t *ref = obs_encoder_get_ref(encoder);
+	if (!ref) {
+		pthread_mutex_unlock(&group->mutex);
+		return false;
+	}
+	da_push_back(group->encoders, &ref);
+	pthread_mutex_unlock(&group->mutex);
+
+	/* The view, outside the group's lock, which encoder_add_view takes to count the member: this member is
+	 * **inherited**, so the group's readiness counts only the members it created - and the shared member's
+	 * frames are anchored by the group that started it, which is why its consumers are held to that anchor
+	 * and never to two anchors at once. */
+	if (!encoder_add_view(encoder, group, true)) {
+		pthread_mutex_lock(&group->mutex);
+		da_erase_item(group->encoders, &ref);
+		pthread_mutex_unlock(&group->mutex);
+		obs_encoder_release(ref);
+		return false;
+	}
+
+	blog(LOG_INFO, "obs-encoder: encoder '%s' joined a second rendition set as a shared member - it encodes "
+		       "once for both",
+	     obs_encoder_get_name(encoder));
+	return true;
+}
+
 void obs_encoder_group_destroy(obs_encoder_group_t *group)
 {
 	if (!group)
@@ -2956,7 +3771,17 @@ void obs_encoder_group_destroy(obs_encoder_group_t *group)
 
 	pthread_mutex_lock(&group->mutex);
 
-	if (group->num_encoders_started) {
+	/* S2: a view outlives this call while **either** of its lifetimes runs: a member it owns is
+	 * started (num_encoders_started, the count the video thread's connection keeps up), or a consumer
+	 * is delivering into it (num_encoders_delivering, the count of callbacks naming it).
+	 *
+	 * The start count alone granted the destroy of a view built of inherited members - it owns
+	 * nothing, so its count read 0 as soon as its own rendition stopped, while the shared rendition it uploaded
+	 * on went on stamping packets with this very view and locking its mutex on the encode thread.
+	 * That is the Stop-click crash of 2026-11-26 (c0000005 at pthread_mutex_unlock+0x1c, inside
+	 * check_encoder_group_keyframe_alignment). The free now lands in group_view_undelivered, on the
+	 * thread that removes the last delivery, and in obs_encoder_stop's ask-every-view pass. */
+	if (group->num_encoders_started || group->num_encoders_delivering) {
 		group->destroy_on_stop = true;
 		pthread_mutex_unlock(&group->mutex);
 		return;
