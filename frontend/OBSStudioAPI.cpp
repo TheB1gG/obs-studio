@@ -414,13 +414,10 @@ void OBSStudioAPI::obs_frontend_remove_event_callback(obs_frontend_event_cb call
 
 obs_output_t *OBSStudioAPI::obs_frontend_get_streaming_output()
 {
-	auto multitrackVideo = main->outputHandler->multitrackVideo.get();
-	auto mtvOutput = multitrackVideo ? obs_output_get_ref(multitrackVideo->StreamingOutput()) : nullptr;
-	if (mtvOutput)
-		return mtvOutput;
-
-	OBSOutput output = main->outputHandler->streamOutput.Get();
-	return obs_output_get_ref(output);
+	/* The primary destination's multitrack-video session serves the handler's stream output while it is
+	 * active, so StreamingOutput() is the one answer for both shapes. */
+	auto output = main->outputHandler->StreamingOutput();
+	return output ? obs_output_get_ref(output) : nullptr;
 }
 
 obs_output_t *OBSStudioAPI::obs_frontend_get_recording_output()
@@ -542,7 +539,9 @@ void OBSStudioAPI::obs_frontend_set_streaming_service(obs_service_t *service)
 
 obs_service_t *OBSStudioAPI::obs_frontend_get_streaming_service()
 {
-	return main->GetService();
+	/* R3: the profile-service dependents resolve to the first enabled destination's service, not the
+	 * profile's - the destinations page owns service selection, and this is the legacy API's view of it. */
+	return main->StreamingDependentService().Get();
 }
 
 void OBSStudioAPI::obs_frontend_save_streaming_service()

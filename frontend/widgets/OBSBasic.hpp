@@ -20,10 +20,17 @@
 #include "ui_OBSBasic.h"
 #include "OBSMainWindow.hpp"
 
+/* Named rather than relied on through ui_OBSBasic.h: OBSBasic's own declarations speak SceneGridList::Mode (the
+ * dock's menu switches it, SyncSceneGrid() filters by it), and a header that uses a type states where it comes
+ * from. */
+#include <components/SceneGridList.hpp>
+
 #include <OBSApp.hpp>
 #include <oauth/Auth.hpp>
 #include <utility/BasicOutputHandler.hpp>
 #include <utility/OBSCanvas.hpp>
+#include <utility/StreamingDestinations.hpp>
+#include <utility/StreamDestinationRuntime.hpp>
 #include <utility/VCamConfig.hpp>
 #include <utility/platform.hpp>
 #include <utility/undo_stack.hpp>
@@ -37,6 +44,12 @@
 #include <QDragLeaveEvent>
 #include <QDragMoveEvent>
 #include <QScreen>
+/* Named by CreateSceneAddMenuButton's declaration below. MSVC reached the type through another header and
+ * never said so; gcc with Qt6 does not, and because OBSBasic.hpp is included by most of the frontend, one
+ * absent include decided whether the whole Linux build compiled - measured 2026-12-21 as `'QToolButton' does
+ * not name a type` in every TU that includes this header (AGENTS 3a's missing-include class: name the
+ * dependency, do not rely on a transitive one). */
+#include <QToolButton>
 
 #include <obs-frontend-internal.hpp>
 #include <obs.hpp>
@@ -56,6 +69,7 @@ extern volatile bool recording_paused;
 class ColorSelect;
 class OBSAbout;
 class OBSBasicAdvAudio;
+class OBSBasicControls;
 class OBSBasicFilters;
 class OBSBasicInteraction;
 class OBSBasicProperties;
@@ -232,8 +246,6 @@ class OBSBasic : public OBSMainWindow {
 	friend class OBSBasicSourceSelect;
 	friend class OBSBasicSettings;
 	friend class Auth;
-	friend class AutoConfig;
-	friend class AutoConfigStreamPage;
 	friend class ExtraBrowsersModel;
 	friend class OBSYoutubeActions;
 	friend struct BasicOutputHandler;
@@ -279,8 +291,13 @@ private:
 
 	ConfigFile activeConfiguration;
 
-	QScopedPointer<QThread> patronJsonThread;
-	std::string patronJson;
+	/* The streaming destinations of the active profile (service + video tracks per destination).
+	 * Reloaded whenever a profile is activated; see LoadStreamingDestinations(). */
+	StreamingDestinations streamingDestinations;
+
+	/* Runtime mirror of that list - one entry per destination, or one unnamed entry while the profile
+	 * still uses the single-stream layout. See frontend/utility/StreamDestinationRuntime.hpp. */
+	std::vector<StreamDestinationRuntime> streamRuntimes;
 
 	std::unique_ptr<Ui::OBSBasic> ui;
 
@@ -308,7 +325,6 @@ private:
 	void LoadProject();
 
 public slots:
-	void UpdatePatronJson(const QString &text, const QString &error);
 	void UpdateEditMenu();
 
 public:
@@ -447,6 +463,11 @@ private:
 	QList<QPointer<QDockWidget>> extraCustomDocks;
 
 	QPointer<OBSDock> controlsDock;
+	/* The bar itself. Held beside its dock because the live picture pair on it reports state the session
+	 * owns: OBSBasic is the only writer of that state (AGENTS 9.2), so it has to be able to reach the
+	 * widgets that show it. A QPointer because the dock outlives no shutdown: a refresh during teardown
+	 * must find nothing rather than a half-destroyed bar. */
+	QPointer<OBSBasicControls> controlsBar;
 
 public:
 	QAction *AddDockWidget(QDockWidget *dock);
@@ -640,7 +661,6 @@ private slots:
 	void on_toggleListboxToolbars_toggled(bool visible);
 	void on_toggleStatusBar_toggled(bool visible);
 
-	void on_autoConfigure_triggered();
 	void on_stats_triggered();
 
 	void on_resetUI_triggered();
@@ -659,6 +679,15 @@ public:
 	void CreateEditTransformWindow(obs_sceneitem_t *item);
 	void CreatePropertiesWindow(obs_source_t *source);
 
+	/* The footer line of a ladder request: one home for the sentence, called from the prepare's
+	 * worker thread (queued - MultitrackVideoOutput.cpp retries its provider request) and from the
+	 * prepare's main-thread answer (BasicOutputHandler.cpp, which owns the line's end state). The
+	 * bar says what Start is waiting for while the request retries itself - the user's call of
+	 * 2026-12-17, which also removed the plain-settings fallback these retries replaced. */
+	void NoteLadderFetchRetry(const QString &destination, int retry, int retries);
+	void NoteLadderFetchRefused(const QString &destination);
+	void ClearLadderFetchNote();
+
 	/* -------------------------------------
 	 * MARK: - OBSBasic_OutputHandler
 	 * -------------------------------------
@@ -669,11 +698,40 @@ private:
 
 	int disableOutputsRef = 0;
 
+	/* The one answer the taskbar overlay, the tray icon and the profile menu consult on every
+	 * transition: is any output of the app still running.
+	 *
+	 * The streaming half is the session's own runtime record, never the handler's flags: a
+	 * connection's libobs active flag clears about 0.35 s after the stop signal the frontend has
+	 * already handled (the Q13 measurement, quoted again at ServeDeferredStreamStart), and the
+	 * stop reports decide "the session is over" from the runtime entries they have just put back to
+	 * Stopped. Asking a flag here would answer for a connection that already ended - which is the
+	 * stuck red dot the user reported on 2026-12-17: OBSBasic::StopStreaming() runs OnDeactivate()
+	 * synchronously while its outputs are still winding down, and the later report that clears the
+	 * dot can be kept from running by an entry that will never emit a stop signal (retired by
+	 * RetirePreparingDestinations on the user's stop). The recording, replay-buffer and
+	 * virtual-camera halves follow the handler, whose outputs those transitions are about. */
+	inline bool OutputsUpForIndicators()
+	{
+		if (RunningDestinationCount() > 0)
+			return true;
+		if (!outputHandler)
+			return false;
+		return outputHandler->RecordingActive() || outputHandler->ReplayBufferActive() ||
+		       outputHandler->VirtualCamActive();
+	}
+
+	/* A stop is the user's last word about every connection of the session (Q42). An entry the
+	 * prepare phase left at Preparing has no output to stop and emits no stop signal of its own;
+	 * counted as a running connection it holds the session - and with it the Stop control's meaning,
+	 * the sleep inhibition, the profile menu and the taskbar dot - open for a connection that cannot
+	 * report. Defined in OBSBasic_Streaming.cpp beside the stop paths that call it. */
+	void RetirePreparingDestinations(const char *cause);
+
 	inline void OnActivate(bool force = false)
 	{
 		if (ui->profileMenu->isEnabled() || force) {
 			ui->profileMenu->setEnabled(false);
-			ui->autoConfigure->setEnabled(false);
 			App()->IncrementSleepInhibition();
 			UpdateProcessPriority();
 
@@ -697,12 +755,22 @@ private:
 
 	inline void OnDeactivate()
 	{
-		if (!outputHandler->Active() && !ui->profileMenu->isEnabled()) {
-			ui->profileMenu->setEnabled(true);
-			ui->autoConfigure->setEnabled(true);
-			App()->DecrementSleepInhibition();
-			ClearProcessPriority();
+		/* The permanent witness for the indicator trio (the user report of 2026-12-17: the taskbar's
+		 * red dot survived a stopped stream): this line names the two inputs that decide the dot, so a
+		 * stuck indicator reads off the session log without a reproduction. The overlay itself logs its
+		 * transitions in platform-windows.cpp. */
+		blog(LOG_INFO,
+		     "[taskbar] deactivation asked: connections running %zu, outputs up %d, profile menu enabled %d",
+		     RunningDestinationCount(), OutputsUpForIndicators() ? 1 : 0, ui->profileMenu->isEnabled() ? 1 : 0);
 
+		const bool outputsUp = OutputsUpForIndicators();
+
+		if (!outputsUp) {
+			/* The indicators answer to the live set alone: a red dot over a dead stream is the
+			 * incoherence, and the dot and the tray icon come down together even when the menu's
+			 * proxy state is out of step on some other path (the pair below stays guarded by it,
+			 * because the sleep-inhibition counter is incremented on that same proxy's transition
+			 * and an unpaired decrement would un-inhibit a running session). */
 			TaskbarOverlaySetStatus(TaskbarOverlayStatusInactive);
 			if (trayIcon && trayIcon->isVisible()) {
 #ifdef __APPLE__
@@ -713,7 +781,13 @@ private:
 #endif
 				trayIcon->setIcon(QIcon::fromTheme("obs-tray", trayIconFile));
 			}
-		} else if (outputHandler->Active() && trayIcon && trayIcon->isVisible()) {
+		}
+
+		if (!outputsUp && !ui->profileMenu->isEnabled()) {
+			ui->profileMenu->setEnabled(true);
+			App()->DecrementSleepInhibition();
+			ClearProcessPriority();
+		} else if (outputsUp && trayIcon && trayIcon->isVisible()) {
 			if (os_atomic_load_bool(&recording_paused)) {
 #ifdef __APPLE__
 				QIcon trayIconFile = QIcon(":/res/images/obs_paused_macos.svg");
@@ -878,7 +952,7 @@ signals:
 private:
 	OBSProfileCache profiles{};
 
-	void SetupNewProfile(const std::string &profileName, bool useWizard = false);
+	void SetupNewProfile(const std::string &profileName);
 	void SetupDuplicateProfile(const std::string &profileName);
 	void SetupRenameProfile(const std::string &profileName);
 
@@ -895,12 +969,93 @@ private:
 	void UpdateProfileEncoders();
 	std::vector<std::string> GetRestartRequirements(const ConfigFile &config) const;
 	void ResetProfileData();
-	void CheckForSimpleModeX264Fallback();
 
 public:
 	inline const OBSProfileCache &GetProfileCache() const noexcept { return profiles; };
 
 	const OBSProfile &GetCurrentProfile() const;
+	void LoadStreamingDestinations();
+	/* Hand the destination model the frontend's answer to "does something running still name this id" -
+	 * a live connection is a reference to its own id, and the id may not be reused underneath it (Q22).
+	 * LoadStreamingDestinations() calls it before the model is loaded, and the settings page calls it after
+	 * it publishes its staged copy, whose probe points into the dialog. */
+	void InstallDestinationIdProbe();
+	StreamingDestinations &Destinations() { return streamingDestinations; }
+	void RefreshStreamRuntimes();
+	StreamDestinationRuntime *CurrentRuntime();
+	/* The destination served by the output handler's own stream output: the first enabled one of the profile
+	 * (Q42). Its session-level side effects - broadcast state, the "preparing" messages - are the ones the
+	 * single-stream code paths were written for. */
+	StreamDestinationRuntime *PrimaryRuntime();
+	/* The runtime entry of one destination id, used by the per-destination outputs. */
+	StreamDestinationRuntime *RuntimeForId(std::string_view id);
+	/* The runtime entries themselves - the output handler walks them to reach the per-destination
+	 * multitrack-video sessions each one owns (E6), and to clear their state when a session ends. */
+	std::vector<StreamDestinationRuntime> &Runtimes() { return streamRuntimes; }
+	void NoteDestinationStarted(const std::string &id);
+	void NoteDestinationStopped(const std::string &id, long long code, const QString &error = {});
+	/* A destination's connection has gone down: its share of a shared encoder group goes with it, so the
+	 * group is destroyed when its last consumer leaves. The handler owns the groups; this is only the door
+	 * into them for the signal handlers that live in AdvancedOutput.cpp. */
+	void ReleaseSharedGroupConsumer(std::string_view id);
+	/* The reconnect of an extra destination reaches the status bar through here: the output handler owns
+	 * that connection and its signal handlers, so the widget never points at an entry that can disappear. */
+	void NoteDestinationReconnect(const std::string &id, long long seconds);
+	void NoteDestinationReconnected(const std::string &id);
+	/* Hand the current set of session connections to the status bar (which of them are up, which one is
+	 * between attempts). Called on every session transition. */
+	void PushStreamConnections();
+	/* Q13 (ii): the visible feedback of one destination failing while the rest of the session keeps
+	 * streaming. Deliberately not a dialog: a modal in the middle of a running session blocks the work the
+	 * other destinations are still doing. */
+	void ReportDestinationFailure(const StreamDestinationRuntime &runtime, long long code, bool killed,
+				      const QString &error, bool shared_encoder_failure = false);
+	/* Correlated drops: when several connections fail within a few seconds the shared cause is the uplink, so
+	 * the messages collapse into one line instead of a stack per destination. */
+	qint64 lastDestinationFailureMs = 0;
+	int destinationFailureRun = 0;
+	size_t LiveDestinationCount() const;
+	size_t EnabledDestinationCount() const;
+	/* Destinations that belong to the running session: live, or still working their way through setup and
+	 * the handshake. Q13: the session exists as long as this count is above zero, which is what keeps one
+	 * failed connection from ending a session whose other connections are still going. */
+	size_t RunningDestinationCount() const;
+	/* End one connection of the session the way the skull button does it: a reset of the RTMP socket without
+	 * any end-of-stream data, so the ingest sees a hard drop. An empty id means the first destination. The
+	 * session itself comes down through the normal stop path once nothing is left (Q13). */
+	void KillDestinationUngracefully(std::string id = {});
+	/* Stop one connection of the session by destination id, leaving the others uploading (Q13), and bring
+	 * one back while the rest of the session runs (the restart action of a failure notice). */
+	void StopDestination(std::string id, bool force = false);
+	bool RestartDestination(const std::string &id);
+	/* The start of a restart that arrived while the connection was up: called on the GUI thread from the
+	 * stop signal of that connection, once its share of the encoder group has been released. */
+	void ServePendingDestinationRestart(std::string_view id);
+	/* The pre-gate hook: schedule UI-level actions ("start@18,stop@24,quit@30") from the environment; see
+	 * test/pre-gate/README.md. */
+	void SchedulePregateActions(const QString &spec);
+	/* What the widgets that show the session need: one entry per destination that is live or still
+	 * attempting, with its output, its state and its reconnect counter. Copies on purpose - a widget ticks
+	 * on its own and must not hold on to the runtime vector. With includeStopped the destinations that
+	 * belong to a running session but are not uploading come along too (marked stopped): that is where a
+	 * restart action has to be offered. */
+	struct StreamSessionEntry {
+		std::string id;
+		std::string name;
+		OBSOutput output;
+		StreamDestinationRuntime::State state = StreamDestinationRuntime::State::Stopped;
+		int reconnectAttempt = 0;
+		bool reconnecting = false;
+		bool stopped = false;
+		/* The encoder this destination is fed by and the bitrate it was started with - what the card's
+		 * advisory line shows and what a harness reads from the per-destination log line at start. */
+		std::string encoderName;
+		long long appliedKbps = 0;
+		/* S0: why a connection of a running session is down, empty when it is up. The card renders it
+		 * beside its state so a refusal is readable without opening the log. */
+		std::string failureReason;
+	};
+	std::vector<StreamSessionEntry> StreamSessionSnapshot(bool includeStopped = false) const;
 
 	std::optional<OBSProfile> GetProfileByName(const std::string &profileName) const;
 	std::optional<OBSProfile> GetProfileByDirectoryName(const std::string &directoryName) const;
@@ -1133,6 +1288,14 @@ public:
 public slots:
 	bool RemoveCanvas(OBSCanvas canvas);
 
+	/* The canvases a scene collection loaded live in `canvases` for the life of the window, and a quit
+	 * that does not close the window reaches obs_shutdown() while this window is still alive - the
+	 * census inside obs_free_data then counts them "were remaining" and their blocks are counted as
+	 * leaks afterwards. This releases them at the one point that always runs before the core goes
+	 * away: ~OBSApp, before obs_shutdown(). Idempotent - the member's own destructor does the same
+	 * when ~OBSBasic does run before the shutdown. */
+	void ReleaseLoadedCanvases();
+
 	/* -------------------------------------
 	 * MARK: - OBSBasic_SceneItems
 	 * -------------------------------------
@@ -1250,6 +1413,104 @@ private:
 	std::atomic<obs_scene_t *> currentScene = nullptr;
 	OBSWeakSource lastScene;
 	OBSWeakSource swapScene;
+	/* Set while SyncSceneGrid() rebuilds the rows, so the selection it moves does not travel back into the tree
+	 * as a scene change the user never asked for - and so the model signals the rebuild itself causes cannot
+	 * re-arm the restatement (ScheduleSceneGridSync). */
+	bool sceneGridRebuilding = false;
+	bool sceneGridSyncQueued = false;
+	/* One collection write per burst, not per signal: a drop that joins the list *and* moves the view emits
+	 * twice (modeChanged, manualListChanged) and both answers used to write the file - a person dragging five
+	 * scenes paid five JSON rewrites for one decision. */
+	bool sceneGridSaveQueued = false;
+
+	/* The grid's command surface: the two modes, and the three edits the Manual list supports. Built **once** and
+	 * each named, for two reasons that are the same reason: the dock's right-click menu is the only way a person
+	 * reaches any of this, and a menu rebuilt on every request is a surface the UI probe cannot address (AGENTS 8
+	 * rule 1) - the actions are the state, the menu is only where they are shown. Triggered programmatically, they
+	 * are exactly what a click does, which is what round 161's lesson asks a gate to drive. */
+	QAction *sceneGridShowAllAction = nullptr;
+	QAction *sceneGridShowManualAction = nullptr;
+	QAction *sceneGridAddCurrentAction = nullptr;
+	QAction *sceneGridRemoveAction = nullptr;
+	QAction *sceneGridClearAction = nullptr;
+	/* The dock's two arrows. They are **this dock's** commands and not the Scenes dock's: the toolbar used to
+	 * carry ui->actionSceneUp / actionSceneDown, so the arrows under a grid that has its own order moved the
+	 * tree's order instead (reported 2026-12-10) - a person clicking here saw the Scenes list change and never
+	 * touched it. Named like the menu's, for the same two reasons (AGENTS 8 rule 1): the probe addresses them,
+	 * and a gate that presses the QAction is pressing what a click presses. */
+	QAction *sceneGridUpAction = nullptr;
+	QAction *sceneGridDownAction = nullptr;
+	/* The dock's +. The Scenes dock's entry is a folder-aware menu button, because a folder is a row of the tree;
+	 * this grid has no folders at all, so its + is a plain add-scene whose press also puts the scene on the grid
+	 * (AddSceneToGrid). Same glyph, different command - which is why it is its own QAction and not the tree's
+	 * (AGENTS 9.22), and named for the same probe reason as the two arrows above. */
+	QAction *sceneGridAddAction = nullptr;
+	QMenu *sceneGridMenu = nullptr;
+
+	/* Why the hint line is speaking. There is one refusal left, and it is the honest kind: the drag was real but
+	 * named no scene this collection has. Kept as state rather than as a timed flash, because a message that
+	 * vanishes in three seconds is a message a person can miss while they are looking at the thing they just
+	 * dragged. */
+	bool sceneGridDropRefused = false;
+
+	void SetupSceneGridContextMenu();
+	/* Take the tree's two arrows out of this dock's toolbar and put the dock's own pair in their place
+	 * (SceneGridList::MoveCurrentSceneUp/Down). The icons come from ui->actionSceneUp/Down so the two docks keep
+	 * one look; the commands, their enablement and what they move are this dock's. */
+	void SetupSceneGridToolbar();
+	/* One arrow press: reorder the grid's own list, and say out loud when the view has no list to reorder
+	 * (AGENTS 9.14 - a press that does nothing and says nothing teaches a person the button is decorative). */
+	void MoveGridScene(bool up);
+	/* The dock's +: create a scene, and in the Manual view add it to **this dock's** list - the All view shows
+	 * every scene and needs no help, the Manual view shows only what the list holds, so without the append the
+	 * press would create a cell the person who pressed cannot see. Named rather than a lambda so the probe and a
+	 * gate can press the same command a click presses (AGENTS 8 rule 1). */
+	void AddSceneToGrid();
+
+public:
+	/* These two are public for one reason: the UI probe addresses them (AGENTS 8 rule 1). A gate has to
+	 * create a scene through the same commands the Scenes dock's +, the Edit menu and a folder's context
+	 * menu run, and a second copy written for the harness would measure the copy instead of the product. */
+	/* The one add-scene flow, shared by the tree's +, the grid's + and a folder's context menu: ask a name,
+	 * refuse an empty or a taken one, create, make current, put it on the undo stack. Returns the new scene's
+	 * UUID, empty when nothing was made - the return is what lets a second surface finish its own half instead
+	 * of running a second copy of the flow.
+	 *
+	 * folderPath is the folder the asking surface stands in: a folder's context menu passes the folder it was
+	 * opened on, every other surface passes nothing and the scene joins the top level. givenName is the probe's
+	 * seam (AGENTS 8 rule 1) - a step chain cannot answer a modal it must not block on, so a gate names the
+	 * scene and the flow skips only the asking, not a single check after it. */
+	QString AddSceneWithDialog(const QString &folderPath = {}, const QString &givenName = {});
+	/* The creation half of that flow, reached by every surface once a name has been accepted: record the
+	 * undo entry, make the scene, place its row through the tree's one rule, make it current. Split out so
+	 * the asking and the creating stay one mechanism each (AGENTS 9.14) and a step chain can take the second
+	 * without the first. */
+	QString AddSceneNamed(const std::string &name, const QString &folderPath = {});
+
+private:
+	/* The folder the next scene this app creates belongs in, read once by AddScene(OBSSource) - the one place
+	 * a scene's row is made. That insert cannot be handed the target as an argument, because the row is created
+	 * from libobs's source_create signal, whose callback knows only the source; the signal fires synchronously
+	 * inside obs_scene_create (WaitConnection() is a DirectConnection on the GUI thread), so the member is set,
+	 * read and cleared within one call and never outlives it. Empty means the top level. */
+	QString newSceneFolderPath;
+	/* The one writer of every widget the grid's mode decides - both menu check marks, the enablement of the
+	 * three list edits, and the hint line. Called from the build and from every path that changes or *restores*
+	 * the mode, because setChecked() fires no signal for the state it already holds (AGENTS 9.19). */
+	void RestateSceneGridMode();
+	void SetSceneGridMode(SceneGridList::Mode mode);
+	/* The two announcements a drop makes (AGENTS 9.14: a session must be readable from its log, and a refusal
+	 * must be spoken): what joined, and the one case where nothing could. */
+	void HandleSceneGridDrop(int added, bool switchedFromAll);
+	void HandleSceneGridDropRejected();
+	/* Coalesce the collection write the grid's signals ask for - see sceneGridSaveQueued. */
+	void ScheduleSceneGridSave();
+	/* A dragged name is not an identity; the scene's UUID is. This is the resolver the grid is handed, and it
+	 * reads the same tree the cells are built from so a drop and a rebuild cannot disagree. */
+	QString ResolveSceneUuidByName(const QString &name) const;
+	/* Drop the manual list's entries whose scene is not in the collection. Called from the load, where the
+	 * scene set is final - never from a row rebuild, which also runs while the tree is still being filled. */
+	void PruneSceneGridManualList();
 
 	void LoadSceneListOrder(obs_data_array_t *array);
 	obs_data_array_t *SaveSceneListOrder();
@@ -1283,6 +1544,18 @@ private slots:
 	void on_actionSceneListMode_triggered();
 	void on_actionSceneGridMode_triggered();
 	void SyncSceneGrid();
+	void SyncSceneGridSelection();
+	/* Make a cell's scene the program scene, the one way the grid speaks to the scene list. Called from the
+	 * grid's currentItemChanged when the change is a user's own (not a rebuild, not a press whose gesture has
+	 * not answered yet) and from that gesture's release when it turned out to be a click - which is why it is a
+	 * function and not the body of one connect: the two callers ask the same question of the same cell, and the
+	 * answer must not be written twice. */
+	void ActivateGridCell(QListWidgetItem *cell);
+	/* Queue one restatement of the grid's rows onto the next event-loop turn. Every change to the scene list
+	 * and every show of the dock runs through this, so the grid has ONE way to be filled in - see the connect
+	 * in the constructor for why neither QDockWidget::visibilityChanged nor a per-call-site sync is it. */
+	void ScheduleSceneGridSync();
+	QToolButton *CreateSceneAddMenuButton(QWidget *parent);
 	void on_actionAddScene_triggered();
 	void on_actionRemoveScene_triggered();
 	void on_actionSceneUp_triggered();
@@ -1342,6 +1615,10 @@ private:
 public:
 	obs_service_t *GetService();
 	void SetService(obs_service_t *service);
+	/* R3: the service the profile-level streaming dependents resolve to - the first enabled
+	 * destination's, with the profile's own service as the fallback for a profile without
+	 * destinations. The frontend API, OAuth and the YouTube dock all read through this one answer. */
+	OBSService StreamingDependentService();
 
 	void SaveService();
 	bool LoadService();
@@ -1366,8 +1643,31 @@ private:
 	std::shared_future<void> setupStreamingGuard;
 	bool streamingStopping = false;
 	bool streamingStarting = false;
-	// Set while an ungraceful kill (skull button) is in progress: the resulting "stop" signal must be treated like a normal stop (no error dialog).
-	bool streamingKillActive = false;
+	/* A Stop the user clicked while a Start's prepare still had a provider request in flight. The
+	 * session it names has started no output, so no stop signal will ever arrive to bring it down, and
+	 * the setup continuation must not answer a cancelled Start by putting that stream on the wire - and
+	 * relighting the taskbar dot the Stop had just cleared (the user report of 2026-12-17; the drop is
+	 * spoken in finish_stream_setup, and test/pre-gate/cases/t100-stop-during-prepare.ps1 gates it).
+	 * Set by both stop entry points; the next StartStreaming clears it, that click being a new
+	 * session's word. */
+	bool streamStopRequested = false;
+	/* A Start that arrives while the session of the previous Start is still winding down is not a mis-click:
+	 * it is the user asking for the next session, and ServeDeferredStreamStart() runs it once the session
+	 * has really released its encoders. A Stop (of any kind, including the one on quit) clears the request,
+	 * so the user's last word wins. The deadline is when the request was armed, which is what bounds the
+	 * retries of the serve. */
+	bool pendingStreamStart = false;
+	qint64 pendingStreamStartMs = 0;
+	void ServeDeferredStreamStart();
+
+	/* The sentence the last live picture-override request left behind, shown in the pair's tooltip so a
+	 * refusal is readable at the window and not only in the log (AGENTS 9.14: a request the engine will not
+	 * honour is spoken). Cleared by the next request that is honoured, so it never outlives the press that
+	 * caused it. */
+	QString liveShapeNote;
+	// The ungraceful-kill request is kept per destination (StreamDestinationRuntime::killRequested) rather
+	// than as one flag for the whole session: killing one connection must not silence the failure report of
+	// another connection that dies at the same moment.
 
 public slots:
 	void DisplayStreamStartError();
@@ -1375,6 +1675,7 @@ public slots:
 	void StopStreaming();
 	void ForceStopStreaming();
 	void KillStreamingUngracefully();
+	void ApplyDestinationReconnect(bool &enabled, int &retryDelaySec, int &maxRetries);
 
 	void StreamDelayStarting(int sec);
 	void StreamDelayStopping(int sec);
@@ -1389,19 +1690,33 @@ public slots:
 	// MultitrackVideoOutput::ApplyConfigOverride). Returns false when no change was applied.
 	bool ApplyMultitrackConfigOverride(const std::string &json, std::string *failure_reason);
 
-	// Applies one of the saved multitrack video config override presets (selected via the controls dock preset
-	// toggles), or selects "None" to fall back to the default behavior. Persists the active source and applies it
-	// live when a stream is running.
-	void ApplyMultitrackConfigOverridePreset(int index);
-
-	// Shows/hides the config override preset toggles in the controls dock based on whether enhanced broadcasting
-	// (EnableMultitrackVideo) is enabled, and restores the highlighted toggle (the persisted active source).
-	void UpdateConfigOverridePresetDock();
+	/* The live picture override behind the main-controls pair (Normal / Res override).
+	 *
+	 * ONE writer for the state and its effect. SetDestinationLiveShape arms one connection - and moves the
+	 * encoders that are already running, through the live apply that the ladder already has; SetAllDestinations-
+	 * LiveShape is what a click of the pair calls; LiveShapeArmedFor answers, in one place, the question the
+	 * buttons, the card and a later hotkey all ask: the session's choice when one was made, the stored
+	 * authorship when it was not.
+	 *
+	 * A refusal leaves the state exactly as it was, returns false and writes the sentence into *failure_reason
+	 * for the caller to speak - a request the engine cannot honour is never silent (AGENTS 9.14), and never a
+	 * half-applied change on one connection of a session. */
+	bool SetDestinationLiveShape(const std::string &destId, bool armed, std::string *failure_reason);
+	void SetAllDestinationsLiveShape(bool armed);
+	/* Non-const because the answer reads the profile's destination model and its encoder pool, and that
+	 * object is reached through the app's only (mutable) accessor. */
+	bool LiveShapeArmedFor(const StreamDestinationRuntime &runtime);
+	void RefreshConfigOverrideControls();
 
 	// Toggles the burned-in resolution debug overlay on all active multitrack canvases.
 	void SetMultitrackDebugOverlay(bool enabled, int corner, int size);
 
 private slots:
+	/* The main-controls pair asked for one of its two positions (OBSBasicControls::LiveShapeMode). Queued on
+	 * the connect so a click cannot re-enter the button's own signal stack while the apply restates the
+	 * cards. */
+	void OnConfigOverrideModeClicked(int mode);
+
 	/* Stream action (start/stop) slot */
 	void StreamActionTriggered();
 
