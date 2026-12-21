@@ -78,7 +78,7 @@ static void HandleSampleRate(obs_property_t *prop, const char *id)
 	obs_property_modified(prop, data.get());
 }
 
-static void HandleEncoderProperties(const char *id, std::vector<int> &bitrates)
+static bool HandleEncoderProperties(const char *id, std::vector<int> &bitrates)
 {
 	auto DestroyProperties = [](obs_properties_t *props) {
 		obs_properties_destroy(props);
@@ -91,22 +91,34 @@ static void HandleEncoderProperties(const char *id, std::vector<int> &bitrates)
 		     "Failed to get properties for encoder "
 		     "'%s' (%s)",
 		     EncoderName(id), id);
-		return;
+		return false;
 	}
 
 	obs_property_t *samplerate = obs_properties_get(props.get(), "samplerate");
 	if (samplerate)
 		HandleSampleRate(samplerate, id);
 
+	/* A codec with no bitrate property is that codec's own answer, not a failure of the form: the
+	 * lossless entries of obs-ffmpeg-audio-encoders.c add no row, because their create path hands the
+	 * context bit_rate = 0 and lets FFmpeg derive the rate from the samples. Falling through to the
+	 * message below would log an ERROR for every lossless codec each time a bitrate map is built, and
+	 * an ERROR that is normal is an ERROR nobody reads. */
 	obs_property_t *bitrate = obs_properties_get(props.get(), "bitrate");
+	if (!bitrate) {
+		blog(LOG_DEBUG, "Encoder '%s' (%s) offers no bitrate control - it encodes without one", EncoderName(id),
+		     id);
+		return false;
+	}
 
 	obs_property_type type = obs_property_get_type(bitrate);
 	switch (type) {
 	case OBS_PROPERTY_INT:
-		return HandleIntProperty(bitrate, bitrates);
+		HandleIntProperty(bitrate, bitrates);
+		return true;
 
 	case OBS_PROPERTY_LIST:
-		return HandleListProperty(bitrate, id, bitrates);
+		HandleListProperty(bitrate, id, bitrates);
+		return true;
 
 	default:
 		break;
@@ -116,6 +128,8 @@ static void HandleEncoderProperties(const char *id, std::vector<int> &bitrates)
 	     "Encoder '%s' (%s) returned bitrate property "
 	     "of unhandled type %d",
 	     EncoderName(id), id, static_cast<int>(type));
+
+	return true;
 }
 
 static const char *GetCodec(const char *id)
@@ -136,9 +150,9 @@ static void PopulateBitrateLists()
 
 		/* NOTE: ffmpeg_aac and ffmpeg_opus have the same properties
 		 * their bitrates will also be used as a fallback */
-		HandleEncoderProperties("ffmpeg_aac", fallbackBitrates);
+		const bool aacOffersBitrate = HandleEncoderProperties("ffmpeg_aac", fallbackBitrates);
 
-		if (fallbackBitrates.empty())
+		if (fallbackBitrates.empty() && aacOffersBitrate)
 			blog(LOG_ERROR, "Could not enumerate fallback encoder "
 					"bitrates");
 
@@ -158,9 +172,13 @@ static void PopulateBitrateLists()
 
 			std::string encoder = id;
 
-			HandleEncoderProperties(id, encoderBitrates[encoder]);
+			const bool offersBitrate = HandleEncoderProperties(id, encoderBitrates[encoder]);
 
-			if (encoderBitrates[encoder].empty())
+			/* An empty list with a control present is a form read wrong and stays an ERROR; an empty
+			 * list with no control is the codec's own answer - the lossless codecs of
+			 * obs-ffmpeg-audio-encoders.c add no bitrate row - and the debug line inside the call is
+			 * its witness. An ERROR that is normal is an ERROR nobody reads. */
+			if (encoderBitrates[encoder].empty() && offersBitrate)
 				blog(LOG_ERROR,
 				     "Could not enumerate %s encoder "
 				     "bitrates",
@@ -391,4 +409,17 @@ int FindClosestAvailableAudioBitrate(const char *id, int bitrate)
 	if (prev != 0)
 		return prev;
 	return 192;
+}
+
+int ProfileTrackAudioBitrate(config_t *config, size_t mix_index, const char *id)
+{
+	static const char *names[] = {"Track1Bitrate", "Track2Bitrate", "Track3Bitrate",
+				      "Track4Bitrate", "Track5Bitrate", "Track6Bitrate"};
+	constexpr size_t count = sizeof(names) / sizeof(names[0]);
+
+	if (!config || mix_index >= count)
+		return 0;
+
+	const int bitrate = (int)config_get_uint(config, "AdvOut", names[mix_index]);
+	return FindClosestAvailableAudioBitrate(id, bitrate);
 }
