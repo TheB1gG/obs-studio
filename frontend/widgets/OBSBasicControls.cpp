@@ -48,25 +48,39 @@ OBSBasicControls::OBSBasicControls(OBSBasic *main) : QFrame(nullptr), ui(new Ui:
 		ui->settingsButton, &QPushButton::clicked, this, [this]() { emit this->SettingsButtonClicked(); },
 		Qt::DirectConnection);
 	connect(
-		ui->streamSkullButton, &QPushButton::clicked, this,
-		[this]() { emit this->KillStreamButtonClicked(); }, Qt::DirectConnection);
+		ui->streamSkullButton, &QPushButton::clicked, this, [this]() { emit this->KillStreamButtonClicked(); },
+		Qt::DirectConnection);
 
+	/* The live picture-override pair. Normal runs each definition's own picture; Override runs the picture
+	 * the card's second rescale row claims. The definition stays the author of both numbers (AGENTS 9.1) -
+	 * a click arms the **session**, it never edits a profile - and the receiver,
+	 * OBSBasic::SetAllDestinationsLiveShape, is what moves the running encoders.
+	 *
+	 * The pair's horizontal policy in the .ui is MinimumExpanding, not the Ignored the row's other buttons
+	 * carry: Ignored tells QBoxLayout to ignore both size hints, so the row is split by share - the short
+	 * "Normal" then takes half the column with dead space beside its label while "Res override", the longer
+	 * label of the two, is cut inside the half it was given. MinimumExpanding keeps the size hint as the
+	 * floor (and the hint is computed by the very style that paints the label, so it carries the theme's
+	 * padding and it follows the locale's word length - no hard-coded width to rot), and it still asks for
+	 * the leftover, so the pair fills the row and reads as one control whenever the column is wide enough. */
 	connect(
-		ui->configOverridePreset1Button, &QPushButton::clicked, this,
-		[this]() { emit this->ConfigOverridePresetClicked(0); }, Qt::DirectConnection);
+		ui->configOverrideNormalButton, &QPushButton::clicked, this,
+		[this]() { emit this->ConfigOverrideModeClicked(Normal); }, Qt::DirectConnection);
 	connect(
-		ui->configOverrideNoneButton, &QPushButton::clicked, this,
-		[this]() { emit this->ConfigOverridePresetClicked(1); }, Qt::DirectConnection);
-	connect(
-		ui->configOverridePreset2Button, &QPushButton::clicked, this,
-		[this]() { emit this->ConfigOverridePresetClicked(2); }, Qt::DirectConnection);
+		ui->configOverrideButton, &QPushButton::clicked, this,
+		[this]() { emit this->ConfigOverrideModeClicked(Override); }, Qt::DirectConnection);
 
-	/* Config override preset toggles: exclusive so the applied preset stays highlighted */
-	QButtonGroup *preset_group = new QButtonGroup(this);
-	preset_group->setExclusive(true);
-	preset_group->addButton(ui->configOverridePreset1Button, 0);
-	preset_group->addButton(ui->configOverrideNoneButton, 1);
-	preset_group->addButton(ui->configOverridePreset2Button, 2);
+	/* Exclusive so the picture that runs is the one that is highlighted. The ids are the values the signal
+	 * carries, so the button and the session cannot disagree about which mode a click asked for. */
+	QButtonGroup *modeGroup = new QButtonGroup(this);
+	modeGroup->setExclusive(true);
+	modeGroup->addButton(ui->configOverrideNormalButton, Normal);
+	modeGroup->addButton(ui->configOverrideButton, Override);
+
+	ui->configOverrideNormalButton->setText(QTStr("Basic.Main.ConfigOverride.Normal"));
+	ui->configOverrideNormalButton->setToolTip(QTStr("Basic.Main.ConfigOverride.Normal.Tooltip"));
+	ui->configOverrideButton->setText(QTStr("Basic.Main.ConfigOverride.Override"));
+	ui->configOverrideButton->setToolTip(QTStr("Basic.Main.ConfigOverride.Override.Tooltip"));
 
 	/* Transfer menu actions signals as OBSBasicControls signals */
 	connect(
@@ -313,16 +327,28 @@ void OBSBasicControls::EnableVirtualCamButtons()
 	ui->virtualCamConfigButton->setVisible(true);
 }
 
-void OBSBasicControls::SetConfigOverridePresetActive(int index)
+/* Reflect the session's live picture state. `armed` decides which of the pair is highlighted, `enabled`
+ * says whether a click could be honoured right now, and `stateNote` - when it is not empty - replaces both
+ * tooltips so the row states what it would actually do to the connections that are up (a refusal the user
+ * cannot read at the widget is the AGENTS 9.14 silent-clamp shape, so the sentence belongs here). */
+void OBSBasicControls::SetConfigOverrideState(bool armed, bool enabled, const QString &stateNote)
 {
-	ui->configOverridePreset1Button->setChecked(index == 0);
-	ui->configOverrideNoneButton->setChecked(index == 1);
-	ui->configOverridePreset2Button->setChecked(index == 2);
+	ui->configOverrideNormalButton->setEnabled(enabled);
+	ui->configOverrideButton->setEnabled(enabled);
+	ui->configOverrideNormalButton->setChecked(!armed);
+	ui->configOverrideButton->setChecked(armed);
+
+	if (stateNote.isEmpty()) {
+		ui->configOverrideNormalButton->setToolTip(QTStr("Basic.Main.ConfigOverride.Normal.Tooltip"));
+		ui->configOverrideButton->setToolTip(QTStr("Basic.Main.ConfigOverride.Override.Tooltip"));
+	} else {
+		ui->configOverrideNormalButton->setToolTip(stateNote);
+		ui->configOverrideButton->setToolTip(stateNote);
+	}
 }
 
-void OBSBasicControls::SetConfigOverridePresetVisible(bool visible)
+void OBSBasicControls::SetConfigOverrideVisible(bool visible)
 {
-	ui->configOverridePreset1Button->setVisible(visible);
-	ui->configOverrideNoneButton->setVisible(visible);
-	ui->configOverridePreset2Button->setVisible(visible);
+	ui->configOverrideNormalButton->setVisible(visible);
+	ui->configOverrideButton->setVisible(visible);
 }

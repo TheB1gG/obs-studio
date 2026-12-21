@@ -1,5 +1,7 @@
 #include "SceneTree.hpp"
 
+#include "SceneDragMime.hpp"
+
 #include <obs.h>
 #include <obs-frontend-api.h>
 
@@ -27,11 +29,11 @@ enum SceneItemRole {
 	SceneObsRefRole = Qt::UserRole + 11,
 	ItemTypeRole = Qt::UserRole + 12, // "scene" or "folder"
 	SceneColorRole = Qt::UserRole + 13,
-	FolderSortModeRole = Qt::UserRole + 14, // SceneSortMode stored as int
-	SceneLastUsedRole = Qt::UserRole + 15,  // int counter for last-used ordering
-	FolderDisplayModeRole = Qt::UserRole + 16, // FolderDisplayMode stored as int
+	FolderSortModeRole = Qt::UserRole + 14,     // SceneSortMode stored as int
+	SceneLastUsedRole = Qt::UserRole + 15,      // int counter for last-used ordering
+	FolderDisplayModeRole = Qt::UserRole + 16,  // FolderDisplayMode stored as int
 	FolderCompactLimitRole = Qt::UserRole + 17, // int: how many non-pinned to show in Compact mode
-	ScenePinnedRole = Qt::UserRole + 18,     // bool: whether scene is pinned
+	ScenePinnedRole = Qt::UserRole + 18,        // bool: whether scene is pinned
 };
 
 static constexpr const char *kItemTypeScene = "scene";
@@ -83,6 +85,15 @@ Qt::DropActions SceneTreeModel::supportedDropActions() const
 	return Qt::MoveAction;
 }
 
+Qt::DropActions SceneTreeModel::supportedDragActions() const
+{
+	/* Move for the tree's own reorder, and Copy for the target that only wants to *name* the scenes it is handed
+	 * - the scene grid's manual list. Qt honours a target's setDropAction() only for an action that was offered,
+	 * and the action a drag finishes with decides whether this view deletes the rows it gave away, so an answer
+	 * of MoveAction alone would have made "reference a scene" mean "lose a scene". */
+	return Qt::MoveAction | Qt::CopyAction;
+}
+
 Qt::ItemFlags SceneTreeModel::flags(const QModelIndex &index) const
 {
 	if (!index.isValid())
@@ -93,7 +104,10 @@ Qt::ItemFlags SceneTreeModel::flags(const QModelIndex &index) const
 
 QStringList SceneTreeModel::mimeTypes() const
 {
-	return QStringList() << kMimeFormat;
+	/* Two formats on purpose. The pointer blob is what dropMimeData() needs to move rows inside this model;
+	 * the names are for a target that wants to *reference* scenes without moving them - the scene grid's
+	 * manual list - and cannot use a pointer it has no business dereferencing. See components/SceneDragMime.hpp. */
+	return QStringList() << kMimeFormat << QLatin1String(kObsSceneDragMime);
 }
 
 QMimeData *SceneTreeModel::mimeData(const QModelIndexList &indexes) const
@@ -140,11 +154,30 @@ QMimeData *SceneTreeModel::mimeData(const QModelIndexList &indexes) const
 	}
 
 	mimeData->setData(kMimeFormat, bytes);
+
+	/* Name the dragged scenes as well, for the referencing targets. A dragged folder contributes the scenes
+	 * inside it, which is what a person expects when they grab a folder: the tree takes the folder, the grid
+	 * takes its contents. */
+	QStringList names;
+	std::function<void(const QStandardItem *)> collectNames = [&](const QStandardItem *item) {
+		if (!item)
+			return;
+		if (item->data(ItemTypeRole).toString() == kItemTypeScene) {
+			names.append(item->text());
+			return;
+		}
+		for (int i = 0; i < item->rowCount(); ++i)
+			collectNames(item->child(i));
+	};
+	for (QStandardItem *item : topLevel)
+		collectNames(item);
+	EncodeObsSceneDragNames(mimeData, names);
+
 	return mimeData;
 }
 
 bool SceneTreeModel::dropMimeData(const QMimeData *data, Qt::DropAction action, int row, int column,
-                                  const QModelIndex &parent)
+				  const QModelIndex &parent)
 {
 	Q_UNUSED(action)
 	Q_UNUSED(column)
@@ -179,7 +212,7 @@ bool SceneTreeModel::dropMimeData(const QMimeData *data, Qt::DropAction action, 
 	ptr += sizeof(int);
 
 	for (int i = 0; i < count && (ptr + sizeof(QStandardItem *)) <= (bytes.constData() + bytes.size()); ++i) {
-		QStandardItem *originalItem = *reinterpret_cast<QStandardItem * const *>(ptr);
+		QStandardItem *originalItem = *reinterpret_cast<QStandardItem *const *>(ptr);
 		ptr += sizeof(QStandardItem *);
 
 		if (!originalItem)
@@ -223,10 +256,33 @@ bool SceneTreeModel::dropMimeData(const QMimeData *data, Qt::DropAction action, 
 // SceneTreeView — lets Qt's normal InternalMove flow work
 // ============================================================================
 
+/* The one sentence that says a rearrange was refused an activation, printed by whichever half of the gesture
+ * discovers it: startDrag() for a drag Qt itself ran, and the release handler for a press that travelled without
+ * one (the harness's shape, and the shape a slow finger on a lagging tree can produce). Two witnesses, one
+ * wording, so a session reads the same from either. */
+static void LogRearrangeUnselected(const QString &rowName)
+{
+	blog(LOG_INFO, "Scene Tree: a press on '%s' became a drag - the scene it crossed stays unselected",
+	     qUtf8Printable(rowName));
+}
+
 SceneTreeView::SceneTreeView(QWidget *parent) : QTreeView(parent) {}
 
 void SceneTreeView::startDrag(Qt::DropActions supportedActions)
 {
+	/* Authoritative: whatever Qt decided to drag, this press is a rearrange and not a choice of scene.
+	 * The flag has to be up before the call below, because the rows move inside it and the selection
+	 * and current-index changes that move fires are the ones the activation is watching for. */
+	gesture.NoteDrag();
+
+	/* The name for the log line below, taken while the target is still standing. QPersistentModelIndex is not
+	 * a model and has no data() (read qabstractitemmodel.h): ask a QModelIndex for it, which the implicit
+	 * conversion hands over - and take it explicitly, since MSVC rejects a conversion run inside an auto
+	 * declarator (C3536, AGENTS 3a). */
+	const QModelIndex draggedRow = gestureTarget.isValid() ? QModelIndex(gestureTarget) : QModelIndex();
+	const QString rowName = draggedRow.isValid() ? draggedRow.data(Qt::DisplayRole).toString()
+						     : QStringLiteral("(none)");
+
 	// Prune selection: if a folder and its children are both selected,
 	// deselect the children (they travel with the folder).
 	if (QItemSelectionModel *selection = selectionModel()) {
@@ -234,14 +290,30 @@ void SceneTreeView::startDrag(Qt::DropActions supportedActions)
 		for (const QModelIndex &index : selected) {
 			for (QModelIndex walk = index.parent(); walk.isValid(); walk = walk.parent()) {
 				if (selected.contains(walk)) {
-					selection->select(index, QItemSelectionModel::Deselect | QItemSelectionModel::Rows);
+					selection->select(index,
+							  QItemSelectionModel::Deselect | QItemSelectionModel::Rows);
 					break;
 				}
 			}
 		}
 	}
 
-	QTreeView::startDrag(supportedActions);
+	/* Offer Copy as well as the model's Move. This is not cosmetic: QDropEvent::setDropAction() is only
+	 * honoured for an action the drag offered, and an item view whose drag finished with MoveAction **deletes
+	 * the rows it handed out** - which is how a reorder inside this tree works, and would be the destruction of
+	 * a person's scene list when they merely referenced a scene by dropping it on the grid. The tree's own
+	 * reorder still resolves to Move (its model is asked first and takes the row itself), and this view's
+	 * dropEvent already rewrites the finished action to Copy for exactly the same reason. */
+	QTreeView::startDrag(supportedActions | Qt::CopyAction);
+
+	/* The drag is over, so the gesture is decided - and it must be dropped here and not left for a release.
+	 * During a real drag Qt's drag manager holds the pointer, and the view is not guaranteed to see the
+	 * MouseButtonRelease that ends it; a flag left armed would then keep this tree from ever activating a
+	 * scene again, which is a worse defect than the one the guard fixes. The release that does arrive finds
+	 * nothing outstanding and emits nothing - the correct verdict for a rearrange, which activates nobody. */
+	LogRearrangeUnselected(rowName);
+	gesture.Reset();
+	gestureTarget = QPersistentModelIndex();
 }
 
 void SceneTreeView::dragEnterEvent(QDragEnterEvent *event)
@@ -274,22 +346,92 @@ void SceneTreeView::dropEvent(QDropEvent *event)
 
 void SceneTreeView::mousePressEvent(QMouseEvent *event)
 {
-	if (event->button() == Qt::LeftButton) {
+	/* Every path out of here starts from a clean gesture: a press that arms nothing (a second button,
+	 * a modifier, the branch arrow, blank space) must not leave an armed one standing from an earlier
+	 * press, or the release that follows it would activate something nobody clicked. This is also the
+	 * belt for the right button: if a context menu ever swallows the release, the next press - of any
+	 * kind, and the left one that matters - clears the flag on its way in. */
+	gesture.Reset();
+	gestureTarget = QPersistentModelIndex();
+	rightPressed = false;
+
+	if (event->button() == Qt::RightButton) {
+		/* The right button may select, and it must never activate. Nothing downstream needs it to: the
+		 * scene menu takes its subject from the cursor position (OBSBasic::on_scenes_customContextMenuRequested
+		 * asks SceneTree::SceneNameAt / FolderPathAt for the pos it was handed), and a person opening
+		 * the menu on a scene to rename or delete it had their own preview cut to that scene by the
+		 * press - the report of 2026-12-10, which is the same defect the rearrange half of this class
+		 * fixes, wearing a menu's clothes. */
+		rightPressed = true;
+	} else if (event->button() == Qt::LeftButton) {
 		QModelIndex index = indexAt(event->pos());
 		if (index.isValid()) {
 			// Check if click is in the branch/arrow area
 			int depth = 0;
 			QModelIndex parent = index.parent();
-			while (parent.isValid()) { depth++; parent = parent.parent(); }
+			while (parent.isValid()) {
+				depth++;
+				parent = parent.parent();
+			}
 			int branchWidth = (depth + 1) * indentation();
 			if (event->pos().x() < branchWidth) {
 				emit branchClicked(index);
 				event->accept();
 				return;
 			}
+
+			/* A plain left press on a row arms the gesture, and the activation waits for the release:
+			 * the press cannot answer the question the release answers, which is whether this finger is
+			 * choosing a scene or carrying one somewhere else (PressGesture.hpp). With Ctrl/Shift held it
+			 * arms nothing - that press is a multi-select, whose selection semantics belong to the view
+			 * exactly as they are, and a deferred one would move the rubber band's behaviour too. */
+			if (event->modifiers() == Qt::NoModifier) {
+				gesture.Begin(event->pos());
+				gestureTarget = index;
+			}
 		}
 	}
 	QTreeView::mousePressEvent(event);
+}
+
+void SceneTreeView::mouseMoveEvent(QMouseEvent *event)
+{
+	/* Classified before the base class sees the move, so the verdict is up when Qt decides to call
+	 * startDrag() - and the rows move inside that call, with their selection and current-index changes
+	 * arriving while the flag already says "this is a rearrange". */
+	gesture.NoteMove(event->pos());
+
+	QTreeView::mouseMoveEvent(event);
+}
+
+void SceneTreeView::mouseReleaseEvent(QMouseEvent *event)
+{
+	/* The base first: Qt finishes the selection, emits clicked() for the button, and the context menu
+	 * for a right release is raised from inside it. The verdict is taken from the same press the
+	 * gesture was armed by, and both halves of it are dropped here - so a release with no press behind
+	 * it, or a second release of one press, says nothing at all.
+	 *
+	 * The release position is read as a move would be, and it is not a formality: a drag's release lands where
+	 * the finger stopped, far from the press, and a click's lands on it - which makes the release the one event
+	 * that can always be trusted to answer the question (a QAbstractScrollArea viewport is free to filter a
+	 * pointer-move that carries no button, and the harness drives gestures exactly that way - measured
+	 * 2026-12-10: the tree classified nothing from its posted move while the grid did). The authoritative
+	 * half stays startDrag(), which marks any drag Qt itself began, including one carried back to its own
+	 * starting point. */
+	gesture.NoteMove(event->pos());
+
+	const bool announced = gestureTarget.isValid();
+	const bool clicked = gesture.EndAsClick();
+	const QModelIndex target = announced ? QModelIndex(gestureTarget) : QModelIndex();
+	gestureTarget = QPersistentModelIndex();
+
+	if (event->button() == Qt::RightButton)
+		rightPressed = false;
+
+	QTreeView::mouseReleaseEvent(event);
+
+	if (event->button() == Qt::LeftButton && announced)
+		emit pressGestureFinished(target, !clicked);
 }
 
 void SceneTreeView::mouseDoubleClickEvent(QMouseEvent *event)
@@ -309,7 +451,11 @@ void SceneTreeView::mouseDoubleClickEvent(QMouseEvent *event)
 // ============================================================================
 
 CustomColorDelegate::CustomColorDelegate(SceneTreeModel *model, QSortFilterProxyModel *proxy, QObject *parent)
-	: QStyledItemDelegate(parent), model(model), proxy(proxy) {}
+	: QStyledItemDelegate(parent),
+	  model(model),
+	  proxy(proxy)
+{
+}
 
 void CustomColorDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const
 {
@@ -402,8 +548,7 @@ void CustomColorDelegate::paint(QPainter *painter, const QStyleOptionViewItem &o
 	}
 
 	// Paint a pin indicator for pinned scenes (small golden dot before text)
-	if (item->data(ItemTypeRole).toString() == kItemTypeScene &&
-	    item->data(ScenePinnedRole).toBool()) {
+	if (item->data(ItemTypeRole).toString() == kItemTypeScene && item->data(ScenePinnedRole).toBool()) {
 		int depth = 0;
 		QModelIndex parent = index.parent();
 		while (parent.isValid()) {
@@ -448,7 +593,8 @@ bool SceneTreeProxyModel::filterAcceptsRow(int row, const QModelIndex &parent) c
 		return false;
 
 	// Get the source model
-	auto *srcModel = static_cast<SceneTreeModel *>(const_cast<QAbstractItemModel *>(QSortFilterProxyModel::sourceModel()));
+	auto *srcModel =
+		static_cast<SceneTreeModel *>(const_cast<QAbstractItemModel *>(QSortFilterProxyModel::sourceModel()));
 	if (!srcModel)
 		return true;
 
@@ -546,14 +692,47 @@ SceneTree::SceneTree(QWidget *parent_) : QWidget(parent_)
 	searchLayout->addWidget(searchEdit);
 	layout->addLayout(searchLayout);
 
-	connect(treeView->selectionModel(), &QItemSelectionModel::currentChanged,
-	        this, &SceneTree::onItemSelectionChanged);
+	connect(treeView->selectionModel(), &QItemSelectionModel::currentChanged, this,
+		&SceneTree::onItemSelectionChanged);
+	/* The other half of the click-vs-rearrange decision, and the only way a scene becomes current by
+	 * mouse: the press armed the gesture (see SceneTreeView::mousePressEvent) and the release says what
+	 * it turned out to be.
+	 *
+	 * A drag activates nothing - the scene that was showing keeps showing, which is the fix for a
+	 * rearrangement cutting a live stream mid-drag. A click activates the row the press landed on,
+	 * deliberately not by waiting for currentChanged: a press on the row that is already the current one
+	 * fires no such signal, and after a rearrange the highlight is left sitting on the dropped row, so
+	 * a click there is the person finally choosing that scene and must work.
+	 *
+	 * A click on the row that is already live is skipped for the same reason it is skipped today: the
+	 * app's SetCurrentScene would otherwise re-run for a scene it is already showing (and, outside
+	 * studio mode, re-trigger a transition nobody asked for). */
+	connect(treeView, &SceneTreeView::pressGestureFinished, this, [this](const QModelIndex &index, bool wasDrag) {
+		const QString rowName = index.isValid() ? index.data(Qt::DisplayRole).toString()
+							: QStringLiteral("(none)");
+		if (wasDrag) {
+			LogRearrangeUnselected(rowName);
+			return;
+		}
+		if (isSorting || isFiltering)
+			return;
+
+		const QModelIndex sourceIndex = proxyModel->mapToSource(index);
+		QStandardItem *item = model->itemFromIndex(sourceIndex);
+		if (item && IsSceneItem(item)) {
+			obs_scene_t *scene = static_cast<obs_scene_t *>(item->data(SceneObsRefRole).value<void *>());
+			if (scene && scene == currentScene)
+				return;
+		}
+		ActivateIndex(index);
+	});
 	connect(treeView, &QTreeView::clicked, this, [this](const QModelIndex &index) {
 		// Only mark scene active on left-click (not right-click for context menu)
 		QModelIndex sourceIndex = proxyModel->mapToSource(index);
 		if (QStandardItem *item = model->itemFromIndex(sourceIndex)) {
 			if (IsSceneItem(item)) {
-				obs_scene_t *scene = static_cast<obs_scene_t *>(item->data(SceneObsRefRole).value<void *>());
+				obs_scene_t *scene =
+					static_cast<obs_scene_t *>(item->data(SceneObsRefRole).value<void *>());
 				MarkSceneActive(scene);
 			}
 		}
@@ -594,8 +773,7 @@ SceneTree::SceneTree(QWidget *parent_) : QWidget(parent_)
 			SetFolderDisplayMode(item, FolderDisplayMode::Collapsed);
 		}
 	});
-	connect(treeView, &QWidget::customContextMenuRequested, this,
-	        &SceneTree::customContextMenuRequested);
+	connect(treeView, &QWidget::customContextMenuRequested, this, &SceneTree::customContextMenuRequested);
 	connect(model, &SceneTreeModel::modelChanged, this, [this]() {
 		ApplyAllSorts();
 		emit scenesReordered();
@@ -629,6 +807,84 @@ QStandardItem *SceneTree::CreateSceneItem(const QString &name, obs_scene_t *scen
 	item->setDragEnabled(true);
 	item->setDropEnabled(true);
 	return item;
+}
+
+/* Where a row the person has just created belongs inside a container.
+ *
+ * The answer the tree had before this was the same in every case - appendRow, the end - and that is the
+ * report of 2026-12-11: right-clicking a folder and adding something put it "at the complete bottom of the
+ * list", where the person who just asked for it cannot see it. A creation is the newest thing the container
+ * holds, so under the two orders that are the person's own it belongs at the front:
+ *
+ *   - **No Order** (manual): the newest is what they are looking for, and nothing else owns the position;
+ *   - **By Last Used**: the folder is ordered by recency of use, and a thing made this second is the most
+ *     recent thing it has - which is why the stamp below is written *here* and not left to MarkSceneActive.
+ *     That function is what normally advances the counter, and it runs only for the scene being switched to:
+ *     a folder never becomes current, and a new scene keeps no value at all until a switch happens. A row
+ *     with no value answers toInt() == 0, and the comparator's descending compare then puts the newest row
+ *     **last** - so trusting the switch alone made a last-used folder sort its newest creation to the bottom
+ *     at the next re-sort. One counter, one meaning: larger is more recent, whether it got there by being
+ *     made or by being shown.
+ *
+ * Pinned rows keep the front: ApplyFolderSort gives them the first positions under **every** mode, so a
+ * manual folder must not let a fresh row cut in front of one, or the folder would look different before and
+ * after its next sort.
+ *
+ * Two containers this deliberately leaves alone. An **alphabetical** folder owns its own positions, so the
+ * row is appended and that folder's own sort places it (one mechanism per computation, AGENTS 9.14). And the
+ * **top level** keeps appending at the end, which is where OBS has always put a new scene and what the user
+ * asked to keep: the ask was about the folder they right-clicked, not about the tree's own list. */
+void SceneTree::PlaceCreatedChild(QStandardItem *parent, QStandardItem *item)
+{
+	if (!parent || !item)
+		return;
+
+	const bool inFolder = IsFolderItem(parent);
+	const SceneSortMode mode = inFolder ? GetFolderSortMode(parent) : SceneSortMode::SortNone;
+
+	if (!inFolder) {
+		parent->appendRow(item);
+		return;
+	}
+
+	if (mode == SceneSortMode::SortAZ || mode == SceneSortMode::SortZA) {
+		parent->appendRow(item);
+		ApplyFolderSort(parent);
+		return;
+	}
+
+	if (mode == SceneSortMode::SortByLastUsed)
+		item->setData(++lastUsedCounter, SceneLastUsedRole);
+
+	int row = 0;
+	while (row < parent->rowCount()) {
+		const QStandardItem *sibling = parent->child(row, 0);
+		if (!sibling || !sibling->data(ScenePinnedRole).toBool())
+			break;
+		++row;
+	}
+	parent->insertRow(row, item);
+}
+
+/* Open a folder in the view for the row that has just been placed inside it.
+ *
+ * A new row in a collapsed folder is a press that produced nothing the person can see (AGENTS 9.14), and
+ * AddFolder has always opened what it made; this is the same promise for the folder the thing went **into**.
+ * isSyncingExpand guards the expand/collapse handler, so this opens the row without rewriting the folder's
+ * stored display mode - the person's Compact/Collapsed setting is theirs to change, not a side effect of
+ * adding a scene. */
+void SceneTree::ExpandFolderForRow(QStandardItem *folder)
+{
+	if (!folder || !IsFolderItem(folder))
+		return;
+
+	QModelIndex sourceIndex = model->indexFromItem(folder);
+	if (!sourceIndex.isValid())
+		return;
+
+	isSyncingExpand = true;
+	treeView->expand(proxyModel->mapFromSource(sourceIndex));
+	isSyncingExpand = false;
 }
 
 // --- Path helpers -------------------------------------------------------------
@@ -720,7 +976,7 @@ void SceneTree::EnumerateScenes(const std::function<void(const QString &, obs_sc
 }
 
 void SceneTree::EnumerateScenesImpl(const QStandardItem *parent,
-                                    const std::function<void(const QString &, obs_scene_t *)> &callback) const
+				    const std::function<void(const QString &, obs_scene_t *)> &callback) const
 {
 	for (int i = 0; i < parent->rowCount(); i++) {
 		auto *child = parent->child(i, 0);
@@ -748,7 +1004,13 @@ void SceneTree::AddScene(const QString &name, obs_scene_t *scene, const QString 
 
 	QStandardItem *parent = FindOrCreateFolderPath(folderPath);
 	auto *item = CreateSceneItem(name, scene);
-	parent->appendRow(item);
+	/* The creation owns the position: at the front of a folder whose order is manual or by-last-used, at
+	 * the end of the top level and of an alphabetical folder (see PlaceCreatedChild). Before this the row was
+	 * appended in every case, so a scene added from a folder's own menu landed below everything the person
+	 * had, or - with no folder handed down from that menu at all - outside the folder entirely. */
+	PlaceCreatedChild(parent, item);
+	ExpandFolderForRow(parent);
+	emit layoutChanged();
 
 	QModelIndex sourceIndex = model->indexFromItem(item);
 	QModelIndex proxyIndex = proxyModel->mapFromSource(sourceIndex);
@@ -836,6 +1098,22 @@ QStandardItem *SceneTree::FindSceneItem(const QString &name) const
 
 // --- Reordering ----------------------------------------------------------------
 
+QStandardItem *SceneTree::ReorderParentOf(const QStandardItem *item) const
+{
+	/* QStandardItem::parent() answers **null** for a child of the invisible root - and every scene that is not
+	 * inside a folder is exactly that. These four reorder functions asked for the parent and then dereferenced
+	 * it, so Edit > Order > Move Down on a plain scene took a null this pointer and died inside QtGui:
+	 * c0000005 at qt6gui.dll with obs64.exe!SceneTree::MoveSceneDown+0xaa as the caller's return address
+	 * (crash report 2026-12-10 17-42-10 - the first such stack in this box's whole crash census, which is how
+	 * it stayed hidden: the reorder path had never been walked on a top-level scene since the scene list
+	 * became a tree). The file knew the rule - RemoveScene carries the comment "Top-level item: parent() is
+	 * null for children of the invisible root" and handles it, and MoveSceneToFolder has resolved it by hand
+	 * since it was written. This is that answer in the one place the four have to read, so they cannot drift
+	 * from it again. */
+	auto *parent = item->parent();
+	return parent ? parent : model->invisibleRootItem();
+}
+
 void SceneTree::MoveSceneUp(obs_scene_t *scene)
 {
 	if (!scene)
@@ -845,7 +1123,7 @@ void SceneTree::MoveSceneUp(obs_scene_t *scene)
 	if (!item || item->row() == 0)
 		return;
 
-	auto *parent = item->parent();
+	auto *parent = ReorderParentOf(item);
 	int row = item->row();
 	auto taken = parent->takeRow(row);
 	parent->insertRow(row - 1, taken);
@@ -861,7 +1139,7 @@ void SceneTree::MoveSceneDown(obs_scene_t *scene)
 	if (!item)
 		return;
 
-	auto *parent = item->parent();
+	auto *parent = ReorderParentOf(item);
 	int row = item->row();
 	if (row >= parent->rowCount() - 1)
 		return;
@@ -880,7 +1158,7 @@ void SceneTree::MoveSceneToTop(obs_scene_t *scene)
 	if (!item || item->row() == 0)
 		return;
 
-	auto *parent = item->parent();
+	auto *parent = ReorderParentOf(item);
 	auto taken = parent->takeRow(item->row());
 	parent->insertRow(0, taken);
 	emit scenesReordered();
@@ -895,7 +1173,7 @@ void SceneTree::MoveSceneToBottom(obs_scene_t *scene)
 	if (!item)
 		return;
 
-	auto *parent = item->parent();
+	auto *parent = ReorderParentOf(item);
 	int row = item->row();
 	int lastRow = parent->rowCount() - 1;
 	if (row == lastRow)
@@ -916,16 +1194,21 @@ bool SceneTree::AddFolder(const QString &name, const QString &parentPath)
 	QStandardItem *parent = FindOrCreateFolderPath(parentPath);
 	for (int i = 0; i < parent->rowCount(); i++) {
 		auto *child = parent->child(i, 0);
-		if (child && child->text() == name)
+		if (child && child->text() == name) {
+			/* Spoken, because the person typed a name and got nothing: the dialog that asked for it has
+			 * already closed, so a silent false here is a press with no answer anywhere (AGENTS 9.14). */
+			blog(LOG_WARNING,
+			     "[SceneTree] AddFolder: '%s' already exists in '%s' - the folder was not created",
+			     name.toUtf8().constData(),
+			     parentPath.isEmpty() ? "<top level>" : parentPath.toUtf8().constData());
 			return false;
+		}
 	}
 
 	auto *folder = CreateFolderItem(name);
-	parent->appendRow(folder);
-	QModelIndex sourceIndex = model->indexFromItem(folder);
-	isSyncingExpand = true;
-	treeView->expand(proxyModel->mapFromSource(sourceIndex));
-	isSyncingExpand = false;
+	PlaceCreatedChild(parent, folder);
+	ExpandFolderForRow(parent);
+	ExpandFolderForRow(folder);
 	emit layoutChanged();
 	return true;
 }
@@ -938,14 +1221,14 @@ void SceneTree::RemoveFolder(const QString &path)
 		return;
 
 	auto *folder = FindFolderByPath(path);
-	blog(LOG_INFO, "[RemoveFolder] found folder=%p text=%s",
-	      (void *)folder, folder ? folder->text().toUtf8().constData() : "null");
+	blog(LOG_INFO, "[RemoveFolder] found folder=%p text=%s", (void *)folder,
+	     folder ? folder->text().toUtf8().constData() : "null");
 	if (!folder || folder == model->invisibleRootItem())
 		return;
 
 	auto *parent = folder->parent();
-	blog(LOG_INFO, "[RemoveFolder] folder->parent()=%p invisibleRoot=%p",
-	      (void *)parent, (void *)model->invisibleRootItem());
+	blog(LOG_INFO, "[RemoveFolder] folder->parent()=%p invisibleRoot=%p", (void *)parent,
+	     (void *)model->invisibleRootItem());
 	if (!parent)
 		parent = model->invisibleRootItem();
 
@@ -1004,8 +1287,8 @@ void SceneTree::RemoveFolderAndScenes(const QString &path)
 		return;
 
 	auto *folder = FindFolderByPath(path);
-	blog(LOG_INFO, "[RemoveFolderAndScenes] found folder=%p text=%s",
-	      (void *)folder, folder ? folder->text().toUtf8().constData() : "null");
+	blog(LOG_INFO, "[RemoveFolderAndScenes] found folder=%p text=%s", (void *)folder,
+	     folder ? folder->text().toUtf8().constData() : "null");
 	if (!folder || folder == model->invisibleRootItem())
 		return;
 
@@ -1053,26 +1336,38 @@ void SceneTree::RemoveFolderAndScenes(const QString &path)
 
 	// Queue source removals
 	QVector<obs_source_t *> *sourcesCopy = new QVector<obs_source_t *>(sourcesToRemove);
-	QMetaObject::invokeMethod(this, [sourcesCopy]() {
-		for (auto *source : *sourcesCopy) {
-			blog(LOG_INFO, "[RemoveFolderAndScenes] obs_source_remove %s",
-			      obs_source_get_name(source));
-			obs_source_remove(source);
-			obs_source_release(source);
-		}
-		delete sourcesCopy;
-	}, Qt::QueuedConnection);
+	QMetaObject::invokeMethod(
+		this,
+		[sourcesCopy]() {
+			for (auto *source : *sourcesCopy) {
+				blog(LOG_INFO, "[RemoveFolderAndScenes] obs_source_remove %s",
+				     obs_source_get_name(source));
+				obs_source_remove(source);
+				obs_source_release(source);
+			}
+			delete sourcesCopy;
+		},
+		Qt::QueuedConnection);
 }
 
-QString SceneTree::GetNextFolderName() const
+QString SceneTree::GetNextFolderName(const QString &parentPath) const
 {
-	auto *root = model->invisibleRootItem();
+	/* The suggestion is scoped to the container the new folder will be created in, because AddFolder
+	 * refuses a name a sibling already carries. Reading only the top level offered "Folder" for a sub-folder
+	 * of a folder that already held one - and the press then did nothing but log (the silent refusal this
+	 * file now names). Every child counts, scene or folder: the two share one namespace inside a container,
+	 * which is what that refusal enforces. */
+	const QStandardItem *parent = model->invisibleRootItem();
+	if (!parentPath.isEmpty()) {
+		const QStandardItem *found = FindFolderByPath(parentPath);
+		if (found)
+			parent = found;
+	}
 
-	// Collect all top-level folder names
 	QSet<QString> existing;
-	for (int i = 0; i < root->rowCount(); i++) {
-		auto *child = root->child(i, 0);
-		if (child && IsFolderItem(child))
+	for (int i = 0; i < parent->rowCount(); i++) {
+		const auto *child = parent->child(i, 0);
+		if (child)
 			existing.insert(child->text());
 	}
 
@@ -1128,42 +1423,42 @@ QString SceneTree::SaveLayout() const
 {
 	QJsonArray array;
 
-	std::function<void(const QStandardItem *, QJsonArray &)> save =
-		[&](const QStandardItem *parent, QJsonArray &arr) {
-			for (int i = 0; i < parent->rowCount(); i++) {
-				auto *child = parent->child(i, 0);
-				if (!child)
-					continue;
-				if (IsSceneItem(child)) {
-					QJsonObject obj;
-					obj["type"] = kItemTypeScene;
-					obj["name"] = child->text();
-					QColor color = child->data(SceneColorRole).value<QColor>();
-					if (color.isValid())
-						obj["color"] = color.name(QColor::HexArgb);
-					if (child->data(ScenePinnedRole).toBool())
-						obj["pinned"] = true;
-					arr.append(obj);
-				} else if (IsFolderItem(child)) {
-					QJsonObject obj;
-					obj["type"] = kItemTypeFolder;
-					obj["name"] = child->text();
-					int sortMode = child->data(FolderSortModeRole).toInt();
-					if (sortMode != 0)
-						obj["sortMode"] = sortMode;
-					int displayMode = child->data(FolderDisplayModeRole).toInt();
-					if (displayMode != 0)
-						obj["displayMode"] = displayMode;
-					int compactLimit = child->data(FolderCompactLimitRole).toInt();
-					if (compactLimit > 0)
-						obj["compactLimit"] = compactLimit;
-					QJsonArray children;
-					save(child, children);
-					obj["children"] = children;
-					arr.append(obj);
-				}
+	std::function<void(const QStandardItem *, QJsonArray &)> save = [&](const QStandardItem *parent,
+									    QJsonArray &arr) {
+		for (int i = 0; i < parent->rowCount(); i++) {
+			auto *child = parent->child(i, 0);
+			if (!child)
+				continue;
+			if (IsSceneItem(child)) {
+				QJsonObject obj;
+				obj["type"] = kItemTypeScene;
+				obj["name"] = child->text();
+				QColor color = child->data(SceneColorRole).value<QColor>();
+				if (color.isValid())
+					obj["color"] = color.name(QColor::HexArgb);
+				if (child->data(ScenePinnedRole).toBool())
+					obj["pinned"] = true;
+				arr.append(obj);
+			} else if (IsFolderItem(child)) {
+				QJsonObject obj;
+				obj["type"] = kItemTypeFolder;
+				obj["name"] = child->text();
+				int sortMode = child->data(FolderSortModeRole).toInt();
+				if (sortMode != 0)
+					obj["sortMode"] = sortMode;
+				int displayMode = child->data(FolderDisplayModeRole).toInt();
+				if (displayMode != 0)
+					obj["displayMode"] = displayMode;
+				int compactLimit = child->data(FolderCompactLimitRole).toInt();
+				if (compactLimit > 0)
+					obj["compactLimit"] = compactLimit;
+				QJsonArray children;
+				save(child, children);
+				obj["children"] = children;
+				arr.append(obj);
 			}
-		};
+		}
+	};
 
 	save(model->invisibleRootItem(), array);
 	return QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact));
@@ -1194,10 +1489,11 @@ void SceneTree::LoadLayout(const QString &json)
 			if (!child)
 				continue;
 			if (IsSceneItem(child)) {
-				obs_scene_t *scene = static_cast<obs_scene_t *>(
-					child->data(SceneObsRefRole).value<void *>());
+				obs_scene_t *scene =
+					static_cast<obs_scene_t *>(child->data(SceneObsRefRole).value<void *>());
 				sceneData[child->text()] = scene;
-				QVariant sigVar = child->data(static_cast<int>(Qt::UserRole + 1)); // QtDataRole::OBSSignals
+				QVariant sigVar =
+					child->data(static_cast<int>(Qt::UserRole + 1)); // QtDataRole::OBSSignals
 				if (sigVar.isValid())
 					signalData[child->text()] = sigVar;
 			} else if (IsFolderItem(child)) {
@@ -1211,42 +1507,42 @@ void SceneTree::LoadLayout(const QString &json)
 	root->removeRows(0, root->rowCount());
 
 	// Step 3: Rebuild from JSON using collected scene data (no re-parenting).
-	std::function<void(const QJsonArray &, QStandardItem *)> load =
-		[&](const QJsonArray &arr, QStandardItem *parent) {
-			for (const auto val : arr) {
-				QJsonObject obj = val.toObject();
-				QString type = obj["type"].toString();
-				QString name = obj["name"].toString();
+	std::function<void(const QJsonArray &, QStandardItem *)> load = [&](const QJsonArray &arr,
+									    QStandardItem *parent) {
+		for (const auto val : arr) {
+			QJsonObject obj = val.toObject();
+			QString type = obj["type"].toString();
+			QString name = obj["name"].toString();
 
-				if (type == kItemTypeScene) {
-					auto it = sceneData.find(name);
-					if (it != sceneData.end() && it.value()) {
-						auto *item = CreateSceneItem(name, it.value());
-						if (obj["pinned"].toBool()) {
-							item->setData(true, ScenePinnedRole);
-							item->setIcon(MakeDotIcon(QColor(255, 193, 7)));
-						}
-						parent->appendRow(item);
-						sceneData.erase(it);
+			if (type == kItemTypeScene) {
+				auto it = sceneData.find(name);
+				if (it != sceneData.end() && it.value()) {
+					auto *item = CreateSceneItem(name, it.value());
+					if (obj["pinned"].toBool()) {
+						item->setData(true, ScenePinnedRole);
+						item->setIcon(MakeDotIcon(QColor(255, 193, 7)));
 					}
-				} else if (type == kItemTypeFolder) {
-					auto *folder = CreateFolderItem(name);
-					int sortMode = obj["sortMode"].toInt(0);
-					if (sortMode != 0)
-						folder->setData(sortMode, FolderSortModeRole);
-					int displayMode = obj["displayMode"].toInt(0);
-					if (displayMode != 0)
-						folder->setData(displayMode, FolderDisplayModeRole);
-					int compactLimit = obj["compactLimit"].toInt(0);
-					if (compactLimit > 0)
-						folder->setData(compactLimit, FolderCompactLimitRole);
-					parent->appendRow(folder);
-					QJsonArray children = obj["children"].toArray();
-					if (!children.isEmpty())
-						load(children, folder);
+					parent->appendRow(item);
+					sceneData.erase(it);
 				}
+			} else if (type == kItemTypeFolder) {
+				auto *folder = CreateFolderItem(name);
+				int sortMode = obj["sortMode"].toInt(0);
+				if (sortMode != 0)
+					folder->setData(sortMode, FolderSortModeRole);
+				int displayMode = obj["displayMode"].toInt(0);
+				if (displayMode != 0)
+					folder->setData(displayMode, FolderDisplayModeRole);
+				int compactLimit = obj["compactLimit"].toInt(0);
+				if (compactLimit > 0)
+					folder->setData(compactLimit, FolderCompactLimitRole);
+				parent->appendRow(folder);
+				QJsonArray children = obj["children"].toArray();
+				if (!children.isEmpty())
+					load(children, folder);
 			}
-		};
+		}
+	};
 
 	load(doc.array(), root);
 
@@ -1291,6 +1587,13 @@ void SceneTree::Clear()
 {
 	model->clear();
 	currentScene = nullptr;
+	/* The selection died with the model, and OBSBasic publishes its own copy
+	 * of the current scene as a raw pointer the graphics thread reads
+	 * lock-free. That copy is retired by this signal - upstream's
+	 * QListWidget::clear() fired currentItemChanged and therefore emitted it
+	 * for free; the tree has to say it by hand, or the published pointer
+	 * survives the scene-collection switch that frees the scene under it. */
+	emit sceneSelectionChanged();
 }
 
 void SceneTree::ExpandAll()
@@ -1343,7 +1646,7 @@ QString SceneTree::FolderPathAt(const QPoint &pos) const
 		qWarning() << "[SceneTree] FolderPathAt returning path:" << path.toUtf8().constData();
 		return path;
 	}
-		return {};
+	return {};
 }
 
 void SceneTree::SetFilterText(const QString &text)
@@ -1360,7 +1663,24 @@ void SceneTree::onItemSelectionChanged()
 	if (isSorting || isFiltering)
 		return;
 
-	QModelIndex proxyIndex = treeView->currentIndex();
+	/* The press no longer decides. While a left press has not yet revealed itself as a click, and for
+	 * the whole time the right button is down, the application keeps the scene it already has: what the
+	 * highlight moved to may be a row that is only being carried somewhere, and switching to it there
+	 * put a scene on air when a person dragged it to another place in the list (measured 2026-12-10 -
+	 * "User switched to scene" printed by a rearrange, in a live session). The release answers, and
+	 * answers through pressGestureFinished below, naming the row the press landed on. */
+	if (treeView->ActivationPending())
+		return;
+
+	ActivateIndex(treeView->currentIndex());
+}
+
+/* The one place this class decides which scene the application shows, and the one place it says so. The
+ * write and the emit belong together: currentScene is what OBSBasic reads back from the signal, so a
+ * write without the emit would leave the tree naming a scene the program never switched to, and an emit
+ * without the write would have the app read the old one. */
+void SceneTree::ActivateIndex(const QModelIndex &proxyIndex)
+{
 	if (!proxyIndex.isValid()) {
 		currentScene = nullptr;
 		emit sceneSelectionChanged();
@@ -1368,7 +1688,7 @@ void SceneTree::onItemSelectionChanged()
 	}
 
 	QModelIndex sourceIndex = proxyModel->mapToSource(proxyIndex);
-	auto *item = model->itemFromIndex(sourceIndex);
+	QStandardItem *item = model->itemFromIndex(sourceIndex);
 	if (item && IsSceneItem(item)) {
 		currentScene = static_cast<obs_scene_t *>(item->data(SceneObsRefRole).value<void *>());
 		emit sceneSelectionChanged();
@@ -1479,6 +1799,11 @@ void SceneTree::ApplyFolderSort(QStandardItem *folder)
 			return a->text().toLower() < b->text().toLower();
 		if (mode == SceneSortMode::SortZA)
 			return a->text().toLower() > b->text().toLower();
+		/* One clock answers this: SceneTree::lastUsedCounter, advanced by MarkSceneActive when a scene
+		 * becomes current and by PlaceCreatedChild when a row is made (larger is more recent either way).
+		 * The creation half is what keeps a new row at the front of a by-last-used folder: without it the
+		 * row carries no value, toInt() answers 0, and the descending compare puts the newest thing the
+		 * folder holds at its bottom - which is the report of 2026-12-11 in its less visible form. */
 		if (mode == SceneSortMode::SortByLastUsed)
 			return a->data(SceneLastUsedRole).toInt() > b->data(SceneLastUsedRole).toInt();
 		return false;
