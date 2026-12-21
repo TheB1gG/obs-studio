@@ -25,29 +25,23 @@
         {
             "type": "git",
             "url": "https://github.com/FFmpeg/FFmpeg.git",
-            "tag": "n7.1.1",
-            "commit": "db69d06eeeab4f46da15030a80d539efb4503ca8",
+            "tag": "n9.1",
+            "commit": "74e4393595cf2b5857f0da925c4e0dd74ea306e5",
             "disable-shallow-clone": true
         },
         {
             "type": "git",
             "dest": "obs-deps",
             "url": "https://github.com/TheB1gG/obs-deps.git",
-            "tag": "2026-09-06",
-            "commit": "6ce99bbcd8cce4781120572f1294a03f100964c9"
-        },
-        {
-            "type": "patch",
-            "paths": [
-                "patches/ffmpeg/0001-lavc-vaapi_encode-Query-surface-alignment.patch",
-                "patches/ffmpeg/0002-lavc-vaapi_encode_h265-Use-surface-alignment.patch"
-            ]
+            "tag": "2026-12-16",
+            "commit": "755b935bfb0b7e7b36ec4f9d446917b5178403e7"
         },
         {
             "type": "shell",
             "commands": [
                 "patch -Np1 -i obs-deps/deps.ffmpeg/patches/FFmpeg/0001-flvdec-handle-unknown.patch",
-                "patch -Np1 -i obs-deps/deps.ffmpeg/patches/FFmpeg/0002-libaomenc-presets.patch"
+                "patch -Np1 -i obs-deps/deps.ffmpeg/patches/FFmpeg/0002-libaomenc-presets.patch",
+                "patch -Np1 -i obs-deps/deps.ffmpeg/patches/FFmpeg/0004-matroska-webm-10us-timecode-scale.patch"
             ]
         }
     ]
