@@ -297,6 +297,26 @@ QString EncoderShapeCodecWord(const std::string &type);
 void EncoderShapeCodecEntries(QComboBox *combo, bool video, const QString &stored, const QStringList &serviceCodecs);
 /* The downscale filter: the Video tab's seven, with the head entry that leaves the choice to the profile. */
 void EncoderShapeScaleEntries(QComboBox *combo, const QString &stored);
+
+/* The single answer to "does this request scale anything?", shared by the surfaces that offer a downscale
+ * filter: the Video page's box, an encoder definition's shape row, and a card's live override row. A request
+ * that names no size keeps the canvas, and the canvas filtered to the canvas filters no pixel - so it is the
+ * same answer as an equal pair, and a box still offering seven filters for it promises a step the encoder will
+ * never run (AGENTS 9.14: a field the user edits is a promise the engine keeps). */
+bool EncoderShapeNeedsNoDownscale(int canvasW, int canvasH, const EncoderShapeRequest &shape);
+
+/* The same rule read off two combo texts, for the surfaces that hold a size as text ("1920x1080") rather than
+ * as a request: the Video page's base/output pair and the file output's Rescale Output row. Text that parses
+ * as no size proves nothing, and answers "no" - a sentence shown on a bad parse is worse than none. */
+bool ShapeSizeTextsMatchNoDownscale(const QString &baseText, const QString &outText);
+
+/* One writer for one filter box, so no surface grows its own notion of the state (AGENTS 9.19): the unavailable
+ * item carries the box's own answer as its hidden data, which is what keeps a display state from writing a
+ * gpu_scale_type the definition never named (AGENTS 9.16 - a scaler that appears out of nowhere moves a
+ * rendition's identity and spends a second encoder session), and the writer is idempotent because the build
+ * pass and every later restatement call it. */
+void EncoderShapeApplyScaleAvailability(QComboBox *scale, int canvasW, int canvasH, const EncoderShapeRequest &shape,
+					const QString &stored);
 /* The size: the session's canvas, the canvas divided by the advanced output's factors, and the definition's
  * own size when that is not on the list. The box is editable with the same validator. */
 void EncoderShapeResolutionEntries(QComboBox *combo, int canvasW, int canvasH, const EncoderShapeRequest &stored);
@@ -815,6 +835,20 @@ private:
 	 * lose your settings?" is no. Never called for the automatic page-open ask. */
 	void AskLadderRenditionConflicts(const std::string &id, const std::vector<LadderRendition> &rows);
 
+	/* The endpoint moved, so the answer this card holds is the one a connection it no longer dials gave:
+	 * drop THIS destination's renditions with the fetched document that already goes with it. A rendition
+	 * that is the provider's answer taken in without any change goes without being asked about; one
+	 * carrying settings of the person's own is asked for first, keep being the default and the escape.
+	 * One card only - another card's ladder is another card's answer - and the definitions the old ladder
+	 * made stay in the pool: this removes the card's claim on them, never the defs themselves (AGENTS
+	 * 9.16: one definition can be what two cards upload). */
+	void ClearLadderRenditionsForEndpointChange(const std::string &id);
+
+	/* Its question, as a modal parented to this dialog (AGENTS 3g: a helper whose path needs a widget is
+	 * handed one by every caller - a null parent here is a null dereference on the calling thread, not a
+	 * skip). True clears, false keeps. */
+	bool AskKeepOrClearRenditions(const QString &name, int count);
+
 	/* The card's ladder line, by destination id, while its card is on the page: the completion of a fetch
 	 * restates that label (RefreshDestinationLadderNote) rather than rebuilding the page under the user.
 	 * QPointer, because a rebuild deletes the label and an answer that lands afterwards has to drop. */
@@ -845,6 +879,25 @@ private:
 		QPointer<QLabel> address_label;
 		QPointer<QWidget> overlay_row;
 		QPointer<QWidget> box;
+		/* The ladder-import row of the Tracks section: the provider-shaped JSON a person hands a card
+		 * that has no provider to ask. The path field (typed, pasted, or filled by the picker - the
+		 * field is editable on purpose, so a keyboard-only person and the probe both reach it without
+		 * an OS dialog), the button that opens the picker, the button that takes the ladder away, and
+		 * the line that states the outcome: the file with its byte and rendition counts, or the reason
+		 * a file was refused (AGENTS 9.14: a request that cannot be honoured is spoken).
+		 *
+		 * Built for EVERY card and shown by StreamingDestinations::isCustomEndpoint in
+		 * RefreshDestinationLadderState - never by a build-time test of the endpoint (AGENTS 9.2: a card
+		 * that is being edited acquires its endpoint later, and a row built only for the endpoint that
+		 * was there when the page opened cannot be shown to the one the user just typed). Where a
+		 * provider ships the ladder the provider is its author, so the row stays hidden there: a
+		 * stored document beside a live GetClientConfiguration request is exactly the state that
+		 * outranked the provider in the 2026-11-22 session. */
+		QPointer<QWidget> import_row;
+		QPointer<QLineEdit> import_path;
+		QPointer<QPushButton> import_button;
+		QPointer<QPushButton> import_clear;
+		QPointer<QLabel> import_state;
 		/* The "Enable GoLive API" tick, on the stream-key row (the key is what the request this switch
 		 * makes carries, so the secret and the decision to send it travel together). It is the widget of
 		 * [Stream-<id>] EnableMultitrackVideo - the destination's own GoLive switch, default on, read
@@ -934,6 +987,23 @@ private:
 	 * Measured 2026-11-30: the keystroke path plus the re-arming debounce dialed ten ladder requests for
 	 * one typed stream key, and the user named the price - a provider rate limit. */
 	void RefreshDestinationLadderState(const std::string &id, bool fromEdit = false, bool armFetch = true);
+	/* The ladder-import row of one card - the provider-shaped JSON a person hands a destination that has no
+	 * provider to ask. Visibility, the file it names and the verdict on it are all read back from the
+	 * staged model (multitrackLadderDocumentState / multitrackLadderDocumentSource) and never remembered
+	 * from the press that wrote them (AGENTS 9.19: an initial state is not a transition, so the card's build
+	 * calls this too, and a profile that already carries a document states it on the first open).
+	 *
+	 * The row shows exactly where the endpoint is the person's own (StreamingDestinations::isCustomEndpoint)
+	 * and hides on a provider card, where the provider is the ladder's author. */
+	void RestateDestinationLadderImport(const std::string &id);
+	/* Read 'path', classify it with the parser the session itself uses
+	 * (StreamingDestinations::ladderDocumentStateOf - one mechanism, AGENTS 9.14), and stage the document
+	 * with the tick that arms it, or refuse: nothing is written on a refusal, so a Cancel after one leaves
+	 * the profile untouched, and the reason is named on the row and in the log. */
+	bool ImportDestinationLadder(const std::string &id, const QString &path);
+	/* Take the imported ladder away - the two keys, never the person's Go-Live tick, which is their
+	 * decision to undo and not ours to retire with the file (AGENTS 9.11). */
+	void ClearDestinationLadderImport(const std::string &id);
 	/* After a video-mode apply: every card's "Maximum Video Resolution" row offers the sizes and rates the
 	 * session can now deliver, which is a question about the canvas that just moved. Restates the cards in
 	 * place - a rebuild would destroy the fields this restates (AGENTS 9.12) - and arms no provider ask
@@ -1077,6 +1147,14 @@ private:
 	 * dead one answered in 275 ms), a claim that moves earns its own retry, and an answer resets the pair so a
 	 * later failure is retried again. The press needs none of this: a person pressing Fetch is the retry. */
 	std::map<std::string, size_t> destinationLadderRetriedAsk;
+	/* Why this card's automatic ask is refused by one of RunAutoLadderFetch's guards, in the words the log
+	 * prints. A card that never dials its provider is a card whose reason has to be readable: every guard
+	 * returned false in silence, which is what left "I enable the golive api and still see the old settings"
+	 * with nothing in the log to read (AGENTS 9.14: a request that cannot be honoured is spoken). Kept per
+	 * card and printed only when the reason CHANGES - the arm path runs per keystroke, and a line per arm
+	 * would be the flood AGENTS 9.16 refuses. Cleared when a request goes out, so a refusal that comes back
+	 * after an ask is reported again rather than being swallowed as a repeat. */
+	std::map<std::string, QString> destinationLadderAskRefusals;
 	/* What the process-wide answer cache did for this card's last automatic ask - `miss` (nothing stored
 	 * for this claim: the first ask of it in this run), `hit` (served from cache, no request left the
 	 * app), `expired` (an answer was stored and had passed the 48 h window), and `forced` (a press,
@@ -1099,6 +1177,9 @@ private:
 	 * next identical ask; the count and the floor clock do **not**, because nothing left the app and a
 	 * following real change must not wait behind a request that never happened. */
 	void NoteLadderAnswered(const std::string &id, size_t signature);
+	/* Name the guard that refused this card's automatic ask, once per change of the reason (see
+	 * destinationLadderAskRefusals). */
+	void NoteLadderAskRefusal(const std::string &id, const char *why);
 	/* The signature of the question the card would ask **now**, from the staged model - the same builder
 	 * the request uses, so the guard and the wire cannot disagree about what was asked. */
 	size_t LadderAskSignature(const std::string &id);
@@ -1276,6 +1357,14 @@ private:
 	 * pool's order after a reopen - the defs are the same objects and carry the provider's row name, so the
 	 * card's list does not depend on a fetch having happened in this session. */
 	std::vector<std::string> DestinationRenditionDefs(const std::string &id);
+	/* Which card claims this definition as one of its renditions, or an empty string when no card does.
+	 * Read from the two lists that name renditions - this dialog's staged rows and each card's durable
+	 * references - and never from the definition's origin tag: a fetch that matched a rendition onto a
+	 * definition another card had made keeps that definition's origin (measured 2026-12-19), and a tag
+	 * cannot tell a mirror a card still uploads from one its endpoint moved away from, because the clear
+	 * that follows an endpoint change removes the card's CLAIM on the defs and never the defs themselves
+	 * (AGENTS 9.16). Ownership is a claim, so it is read where claims are written. */
+	std::string DestinationClaimingRendition(const std::string &defId) const;
 	/* The one line the Video tracks picker shows before it is opened - "all renditions: 2560x1440@60 +
 	 * 1920x1080@60", built from the shapes of that list. Empty when the card has no renditions, and the
 	 * picker then shows the shared-encoder entry the way it did before. */
@@ -1431,7 +1520,7 @@ private:
 	 * not a definition - it left the pool on 2026-12-04), and a provider ladder row is a live row of its
 	 * card's ladder while it names no slot at all. */
 	struct EncoderDefReasons {
-		bool ladder_owned = false;    /* origin "provider:<card id>": a mirror of one card's ladder row */
+		bool ladder_owned = false;    /* a card claims it as one of its renditions */
 		bool is_video = false;        /* kind "video": the shape whose encode the pool shares by rendition */
 		bool ladder_override = false; /* the def's settings outrank the provider's rendition (EncoderDef) */
 		bool ladder_override_dedicated = false; /* ... and the fidelity mode asks for its own encode */
@@ -1917,4 +2006,13 @@ public:
 	 * OBSBasicSettings_UiProbe.cpp (UiProbeMainWindowVerbs), which are exactly the ones that never read this
 	 * dialog, and anything else the script asks for answers MISS rather than measuring nothing. */
 	static void StartMainWindowProbe();
+
+	/* The probe's **top-level window witness** (OBSBasicSettings_UiProbe.cpp): one `pregate-ui toplevel:` log
+	 * line per Show of a top-level widget, which is the only channel that can name a window that appears and
+	 * vanishes inside this dialog's own construction - every verb runs after it. Static and called by OBSBasic's
+	 * settings@ / mainprobe@ actions **before** the dialog is built, because arming it from StartUiProbe() is
+	 * one constructor too late. It never touches an event: it logs and lets the event go. A plain Window-type
+	 * top-level that carries neither an object name nor a window title is a widget that escaped into being a
+	 * window of its own, and test/pre-gate/cases/t105-no-downscale-statement.ps1 fails on that line. */
+	static void ArmUiProbeTopLevelWatch();
 };

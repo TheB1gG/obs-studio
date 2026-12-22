@@ -648,7 +648,6 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 
 	LoadFormats();
 
-
 	auto ReloadAudioSources = [](void *data, calldata_t *param) {
 		auto settings = static_cast<OBSBasicSettings *>(data);
 		auto source = static_cast<obs_source_t *>(calldata_ptr(param, "source"));
@@ -750,7 +749,6 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 
 	LoadSettings(false);
 
-
 	// Per-output FPS (streaming/recording) dropdowns must reflect the base video FPS set in the
 	// Video tab, so repopulate them whenever the base FPS changes. They are initially populated
 	// from the saved configuration once all pages have been loaded above.
@@ -776,7 +774,6 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	});
 
 	PopulateOutputFpsDropdowns(GetBaseFpsFromConfig());
-
 
 	ui->advOutTrack1->setAccessibleName(QTStr("Basic.Settings.Output.Adv.Audio.Track1"));
 	ui->advOutTrack2->setAccessibleName(QTStr("Basic.Settings.Output.Adv.Audio.Track2"));
@@ -1466,7 +1463,10 @@ void OBSBasicSettings::LoadDownscaleFilters()
 		downscaleFilter = config_get_string(main->Config(), "Video", "ScaleType");
 
 	ui->downscaleFilter->clear();
-	if (ui->baseResolution->currentText() == ui->outputResolution->currentText()) {
+	/* One comparison for the whole dialog (AGENTS 9.14): the file output's Rescale row and the encoder
+	 * definition's shape row ask this same question of their own pair of sizes, and three notions of
+	 * "matches" would be three sentences that can disagree beside each other. */
+	if (ShapeSizeTextsMatchNoDownscale(ui->baseResolution->currentText(), ui->outputResolution->currentText())) {
 		ui->downscaleFilter->setEnabled(false);
 		ui->downscaleFilter->addItem(QTStr("Basic.Settings.Video.DownscaleFilter.Unavailable"),
 					     downscaleFilter);
@@ -2803,6 +2803,18 @@ void OBSBasicSettings::LoadOutputSettings()
 	ui->advOutStreamFps->setVisible(false);
 	ui->advOutEncoderProps->setVisible(false);
 	ui->advOutTopContainer->setVisible(false);
+
+	/* The Output page's Audio tab is HIDDEN, not removed: its per-track bitrates belong to the encoder
+	 * definitions and the destination track table now, so the tab is a second surface for what those own.
+	 * Hidden through the tab bar and not by taking the page out of the form (AGENTS 9.2: a control whose
+	 * visibility is a rule is built unconditionally and the rule owns the showing), so the page widget, the
+	 * locale key and both LoadAdvOutputAudioSettings() and SaveOutputSettings() stay exactly as they were -
+	 * the values still load and are still written, and restoring the tab is one setTabVisible(true). The
+	 * index is resolved from the page widget rather than written as a number: the tab order is the form's,
+	 * and a literal here would be an uncheckable claim about it that survives a reordering silently. */
+	const int audioTracksTabIndex = ui->advOutTabs->indexOf(ui->advOutputAudioTracksTab);
+	if (audioTracksTabIndex >= 0)
+		ui->advOutTabs->setTabVisible(audioTracksTabIndex, false);
 
 	const char *type = config_get_string(main->Config(), "AdvOut", "AudioEncoder");
 	if (!SetComboByValue(ui->advOutAEncoder, type))

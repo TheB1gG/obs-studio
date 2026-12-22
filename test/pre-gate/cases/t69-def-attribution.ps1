@@ -129,6 +129,17 @@ $dir = Join-Path $PG.Profiles $profile
 # the encode and what stops the ladder fetch from replacing it (AGENTS 9.11's precedence).
 [System.IO.File]::WriteAllText((Join-Path $dir 'stream_encoder_b.json'),
 	'{"version": 1, "video": ["def-card"], "audio": []}')
+# Card a's ladder CLAIM, without which the two mirror rows above are not mirrors at all. An origin tag is not
+# what makes a def somebody's: a fetch that matched a rendition onto a def that already existed keeps that
+# def's original origin, often another card's (EncoderRefs::renditions' comment, measured 2026-12-19 - card b
+# reusing five of card a's renditions). The claim is the `renditions` list, and the pane reads it through
+# OBSBasicSettings::DestinationClaimingRendition, so a fixture that wrote the tag and no list described an
+# ORPHAN and the mirror row's delete label - chosen by `deletable` (OBSBasicSettings_EncoderPool.cpp) - came
+# out as the orphan's, which is the `encoderDefDeleteHint` this case does not ask for at step 'reason-mirror'.
+# `video` stays empty on purpose: a ladder arms the video, so migrateSharedCardsToOwnDefs leaves the list
+# empty for this card (AGENTS 9.13) and the fixture is stable across loads.
+[System.IO.File]::WriteAllText((Join-Path $dir 'stream_encoder_a.json'),
+	'{"version": 1, "video": [], "audio": [], "renditions": ["def-mirror-1080", "def-mirror-720"]}')
 [System.IO.File]::WriteAllText((Join-Path $dir 'recording_encoder.json'),
 	'{"version": 1, "video": ["def-rec"], "audio": []}')
 

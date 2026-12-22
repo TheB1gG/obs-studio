@@ -43,13 +43,28 @@
  * OBS_PREGATE_UISTEPS=<a,b,c>   the step script (default "page:output,geom,grab:tab", which is the dialog arm's:
  *                               the main-window arm has no default - a script is the whole point of it)
  *
+ * A CHANNEL, NOT A VERB - the top-level window witness (PregateTopLevelWatcher / ArmUiProbeTopLevelWatch).
+ * Every verb measures the dialog AFTER it exists, so a window that appears and vanishes inside the dialog's own
+ * constructor is invisible to all of them; that is how a parentless widget shown by its own build pass (the
+ * resolution-override row, 2026-12-23) reached a person's desktop as a black box titled "obs64" with no log line
+ * anywhere. Armed by OBSBasic's settings@ action BEFORE the dialog is built, it logs one line per Show of a
+ * top-level widget:
+ *     pregate-ui toplevel: SHOW class='QWidget' obj='' title='' size=496x60 pos=634,251 qparent='-' type=0x1
+ * and the rule a case reads is the shape of that line: a plain window (type=0x1) carrying neither obj nor title
+ * is a widget that escaped into being a window of its own. A menu is type=0xb and a tooltip 0xd, so the popups
+ * the probe itself opens never trip it, and Qt's own helper windows (the tray message window, the platform
+ * observer windows) are filtered out where they are created. t105 asserts it; the filter logs and returns false,
+ * so it observes events and changes none.
+ *
  * Verbs (every step runs <delay> ms after the previous one, 300 by default, which is what a widget rebuild -
  * a properties view, a destination card, the encoder detail column - needs to settle before it is measured):
  *   page:<i|name>      settings page: 0 general, 1 appearance, 2 output, 3 audio, 4 video,
  *                      5 hotkeys, 6 a11y, 7 advanced (names: general, appearance, output, audio,
  *                      video, hotkeys, a11y, advanced). The Stream page was removed from the form, so
  *                      its index is gone: a step that names it is a MISS, never a silent no-op.
- *   tab:<i>            the page's inner QTabWidget (the Output tab: 0 streaming, 1 recording, ...)
+ *   tab:<i>            the page's inner QTabWidget (the Output tab: 0 streaming, 1 recording, 2 audio,
+ *                      3 replay buffer). A HIDDEN tab is a MISS, never a silent switch to a page the user
+ *                      cannot reach: the Audio tab is hidden while its bitrates live in the encoder defs.
  *   pick:<row>         select a row of the first QListWidget of the current page
  *   pick:<name>:<row>  ... the named one, e.g. pick:encoderDefsList:1
  *   row:<name>         log the current row of a list (empty name: the page's first list); row:<name>:<tag>
@@ -93,6 +108,18 @@
  *                      read wrapper from an empty key). The
  *                      address is the switch of the feature (AGENTS 9.1), so this line answers why a card
  *                      offers a fetch, greys a placeholder, or refuses - without pressing anything.
+ *                      custom='yes|no' import_row='shown|hidden|absent' import_file='..' import_state='..'
+ *                      and doc_staged='none|usable|not-a-ladder' is the **ladder import** control of the
+ *                      Tracks section - the provider-shaped JSON a person hands a destination that has no
+ *                      provider to ask (StreamingDestinations::setMultitrackLadderDocument, the key the
+ *                      session feeds as custom_config). custom= is the rule that owns the row
+ *                      (isCustomEndpoint: the hand-typed server, never a built-in provider), import_row= is
+ *                      the widget's own visibility, the middle two are what the person sees - the path field
+ *                      and the verdict line that states the byte and rendition counts or the reason a file
+ *                      was refused - and doc_staged= is the document as the **dialog** holds it, where the
+ *                      doc= above is what the profile holds: the pair is what makes a staged import
+ *                      measurable before Apply and is the same two-view rule as address=/staged= (AGENTS 9.1).
+ *                      Assert these, not doc= alone, when the question is about the control (AGENTS 9.2).
  *                      renditions='n=5 new=3 shared=2 differ=0 rows=1080p60/ab12cd34+ 720p60/ef56ab12='
  *                      is what the last fetch staged as encoder defs (B2): the row count, how many defs it
  *                      added, how many named one that already existed, how many matched with a difference,
@@ -543,6 +570,7 @@
 #include <QDragEnterEvent> /* the three events griddrag posts at the grid's viewport */
 #include <QDragMoveEvent>
 #include <QDropEvent>
+#include <QEvent> /* the Show event the top-level witness reads */
 #include <QFormLayout>
 #include <QHash> /* the per-widget Move/Resize tallies the headroom arrow step reads back */
 #include <QGroupBox>
@@ -1339,7 +1367,11 @@ static void ProbeSceneGestureStep(const QString &verb, const QString &arg, const
 }
 
 /* One widget's line of a geometry dump, relative to rel (the root of the dump, or the page for `find:`).
- * The fields are the verdicts: see DumpUiGeometry for what WIDE, BELOW and HIDDEN stand for. */
+ * The fields are the verdicts: see DumpUiGeometry for what WIDE, BELOW and HIDDEN stand for. DISABLED is the
+ * widget's own enable state, and it is here because a rule that SHUTS a control (the downscale filter of a
+ * rendition made at the canvas, AGENTS 9.14) otherwise has no channel at all: count=1 and the sentence prove
+ * what the box shows, not that the person cannot open it - which is 8 rule 2's green over a channel the widget
+ * never answered on. */
 void LogGeomLine(QWidget *w, QWidget *rel, const QString &tag)
 {
 	const QPoint at = w->mapTo(rel, QPoint(0, 0));
@@ -1347,13 +1379,14 @@ void LogGeomLine(QWidget *w, QWidget *rel, const QString &tag)
 	const int bottom = at.y() + w->height();
 	blog(LOG_INFO,
 	     "pregate-ui GEOM %s | %-24s %-30s geo=(%4d,%4d %4dx%4d) r=%4d b=%4d | minHint=(%4d,%4d) "
-	     "hint=(%4d,%4d) min=(%4d,%4d) max=(%4d,%4d)%s%s%s text='%38.38s'",
+	     "hint=(%4d,%4d) min=(%4d,%4d) max=(%4d,%4d)%s%s%s%s text='%38.38s'",
 	     qUtf8Printable(tag), w->metaObject()->className(), qUtf8Printable(w->objectName()), at.x(), at.y(),
 	     w->width(), w->height(), right, bottom, w->minimumSizeHint().width(), w->minimumSizeHint().height(),
 	     w->sizeHint().width(), w->sizeHint().height(), w->minimumWidth(), w->minimumHeight(), w->maximumWidth(),
 	     w->maximumHeight(), w->isVisible() ? "" : " HIDDEN",
 	     (w->isVisible() && right > rel->width()) ? " WIDE" : "",
-	     (w->isVisible() && bottom > rel->height()) ? " BELOW" : "", qUtf8Printable(ProbeText(w)));
+	     (w->isVisible() && bottom > rel->height()) ? " BELOW" : "", w->isEnabled() ? "" : " DISABLED",
+	     qUtf8Printable(ProbeText(w)));
 }
 
 /* Settings pages by name, so a step script survives a page-index change. Keep in step with the Pages enum
@@ -1495,6 +1528,15 @@ void OBSBasicSettings::UiProbeNavigate(const QString &verb, const QString &arg, 
 		if (!ok || at < 0 || at >= tabs->count()) {
 			ProbeMiss(step, "tab '" + arg + "' is not a tab of '" + tabs->objectName() + "' (" +
 						QString::number(tabs->count()) + " tabs)");
+			return;
+		}
+		/* A hidden tab is a MISS, never a switch: setCurrentIndex() lands on the page whatever the tab bar
+		 * shows, so without this a case measuring a hidden tab reports a note and a green over a surface the
+		 * user cannot reach - the shape AGENTS 8 rule 2 is about. The Output page's Audio tab is hidden that
+		 * way while its bitrates live in the encoder definitions. */
+		if (!tabs->isTabVisible(at)) {
+			ProbeMiss(step, "tab '" + arg + "' of '" + tabs->objectName() +
+						"' is hidden - there is nothing on it to measure");
 			return;
 		}
 		tabs->setCurrentIndex(at);
@@ -2675,6 +2717,55 @@ void OBSBasicSettings::UiProbeReport(const QString &verb, const QString &arg, co
 						 QString::number(dev_mode
 									 ? destinationEdits.ladderFileRenditionCount(id)
 									 : size_t(0));
+					/* The ladder import row and the rule that owns it. A card can hold a ladder
+					 * nobody fetched - the provider-shaped JSON a person handed this destination -
+					 * and the two questions a gate may ask about that control are the two the
+					 * widget answers: whether it is offered here at all (`custom=` and
+					 * `import_row=`, which is StreamingDestinations::isCustomEndpoint restated on
+					 * every endpoint edit, AGENTS 9.2 - a row that is present but hidden is the
+					 * provider-card state, and a row that is absent was never built), and what the
+					 * card believes it holds (`import_file=` the path field, `import_state=` the
+					 * verdict line the person reads). doc= above is the model's answer; these are
+					 * the window's, and AGENTS 9.2 asks a UI assertion to read the window. Neither
+					 * carries a secret: an imported ladder is a document, not a key (AGENTS 9.3). */
+					/* The staged half of the same question. doc= above is what the PROFILE holds - the
+					 * saved model, the state a session would run on. A card being edited holds a document
+					 * that Apply has not written yet, and a surface that prints only one view of a
+					 * two-view question is the drift AGENTS 9.1 names: the ladder address prints both
+					 * (address= and staged=) for exactly this reason, and the document must too, or a
+					 * mid-dialog import is unmeasurable from the probe and the gate has to assert on the
+					 * wrong column. */
+					const auto staged_doc = destinationEdits.multitrackLadderDocumentState(id);
+					extra += QStringLiteral("' doc_staged='") +
+						 (staged_doc == StreamingDestinations::LadderDocumentState::Usable
+							  ? QStringLiteral("usable")
+							  : (staged_doc == StreamingDestinations::LadderDocumentState::
+										     NotALadder
+								     ? QStringLiteral("not-a-ladder")
+								     : QStringLiteral("none")));
+					const QString iqid = QString::fromStdString(id);
+					auto importRow = ProbeFind<QWidget>(this, "destLadderImportRow_" + iqid, step);
+					auto importPath =
+						ProbeFind<QLineEdit>(this, "destLadderImportPath_" + iqid, step);
+					auto importState =
+						ProbeFind<QLabel>(this, "destLadderImportState_" + iqid, step);
+					extra += QStringLiteral("' custom='") + (destinationEdits.isCustomEndpoint(id)
+											 ? QStringLiteral("yes")
+											 : QStringLiteral("no"));
+					extra += QStringLiteral("' import_row='");
+					extra += importRow ? (importRow->isVisible() ? QStringLiteral("shown")
+										     : QStringLiteral("hidden"))
+							   : QStringLiteral("absent");
+					extra += QStringLiteral("' import_file='") +
+						 ((importPath && !importPath->text().isEmpty())
+							  ? importPath->text()
+							  : QStringLiteral("(none)")) +
+						 QStringLiteral("'");
+					extra += QStringLiteral("' import_state='") +
+						 ((importState && !importState->text().isEmpty())
+							  ? importState->text()
+							  : QStringLiteral("(none)")) +
+						 QStringLiteral("'");
 					extra += QStringLiteral("' audio_tracks='") + QString::number(audio_tracks);
 					/* The endpoint's own capacity, beside the counts: a card with 2 mixes on a WHIP
 				 * endpoint is a legal state of this page, and the line the card shows is decided by
@@ -5250,6 +5341,97 @@ void OBSBasicSettings::StartMainWindowProbe()
 
 	ProbeNote("armed", QString::number(steps.size()) + " step(s) -> " + dir + " (main-window arm)");
 	QTimer::singleShot(1500, win, [dir, steps]() { RunMainWindowProbe(steps, 0, dir, 300); });
+}
+
+/* The witness for a window that exists for a frame.
+ *
+ * Every verb of this probe runs **after** the dialog is constructed, so a window that appears and vanishes
+ * *during* the constructor is invisible to all of them: the grab comes later, the geometry dump comes later,
+ * and a desktop screenshot is not the harness's to take (AGENTS 9.10). The report of 2026-12-23 was exactly
+ * that shape - "a small window that pops up for a split second ... title bar obs64 and is completely black" -
+ * and it was a widget of the resolution-override row created parentless and shown by its own build pass:
+ * `QWidget::setVisible(true)` on a child of a **parentless** widget shows that widget's window, so the row was
+ * a top-level window of its own (496x60, no caption, no title, so Windows paints the executable's name) until
+ * the caller placed it in a layout and reparented it. Nothing in this app could see it; an outside poller of
+ * the pid's windows caught it in one 5 ms sample.
+ *
+ * So the probe carries the channel that can: an application-level event filter, armed by `settings@` **before**
+ * the dialog is constructed, that logs one line per `QEvent::Show` of a top-level widget with the two fields
+ * that identify a window - its objectName and its windowTitle. A window with neither is a widget that escaped
+ * into being a window of its own, because every window this app really shows is named (the main window builds
+ * its title in OBSBasic, the dialogs and docks carry a title, a tooltip or a menu is a Popup/ToolTip type, not a
+ * Window type). That is the assertion `t105` makes.
+ *
+ * It is a witness, never an intervention: the filter logs and returns false, so the event still goes where it
+ * was going, and it is installed only when the probe is armed - a user's session never carries it. */
+namespace {
+class PregateTopLevelWatcher : public QObject {
+public:
+	/* QObject's own parent-taking constructor is not inherited implicitly, so the filter states it: the object
+	 * is parented to the application, which is what ties its life to the event loop it filters. And it installs
+	 * itself, because `new` alone does not - a witness that is constructed but never installed arms, prints its
+	 * own armed line, and then hears nothing at all (measured on the first run of this channel: the census still
+	 * caught the window, the log had no SHOW line, and the two disagreed). */
+	explicit PregateTopLevelWatcher(QObject *parent) : QObject(parent)
+	{
+		if (parent)
+			parent->installEventFilter(this);
+	}
+
+	bool eventFilter(QObject *watched, QEvent *event) override
+	{
+		if (event->type() != QEvent::Show)
+			return false;
+
+		auto *w = qobject_cast<QWidget *>(watched);
+		if (!w || !w->isWindow())
+			return false;
+
+		const QString cls = QString::fromLatin1(w->metaObject()->className());
+		/* Qt's own plumbing rather than a window this app made: the tray helper and the platform
+		 * observer windows exist in every Qt process, carry no object name and no title, and would
+		 * otherwise read as the defect this line exists to catch. */
+		if (cls == QLatin1String("QTrayIconMessageWindow") || cls.endsWith(QLatin1String("ObserverWindow")))
+			return false;
+
+		const QRect g = w->geometry();
+		const QString qparent = w->parent() ? QString::fromLatin1(w->parent()->metaObject()->className())
+						    : QStringLiteral("-");
+		/* type= is Qt's own window type in hex, and it is the field that separates a window from a popup:
+		 * a plain top-level widget is 0x1, a menu or a completion list is 0xb, a tooltip 0xd, a tool 0xe.
+		 * A gate that asked only "nameless and titleless" would fail every menu the probe opens. */
+		ProbeNote(
+			"toplevel",
+			QStringLiteral("SHOW class='%1' obj='%2' title='%3' size=%4x%5 pos=%6,%7 qparent='%8' type=0x9")
+				.arg(cls, w->objectName(), w->windowTitle())
+				.arg(g.width())
+				.arg(g.height())
+				.arg(g.x())
+				.arg(g.y())
+				.arg(qparent)
+				.arg(static_cast<uint>(w->windowType()), 0, 16));
+		return false;
+	}
+};
+} // namespace
+
+/* Called from SchedulePregateActions' settings@ verb, before the dialog is constructed - arming it inside
+ * StartUiProbe() would be one constructor too late, which is exactly where the defect lives. Idempotent, so
+ * both probe arms may ask for it. */
+void OBSBasicSettings::ArmUiProbeTopLevelWatch()
+{
+	if (QString::fromLocal8Bit(qgetenv("OBS_PREGATE_UIPROBE")).isEmpty())
+		return; /* unset variable = the probe is disabled, entirely: no filter, no line */
+
+	static bool armed = false;
+	if (armed)
+		return;
+	armed = true;
+
+	/* Parented to the application, so the filter object dies with it and never outlives the event loop it
+	 * sits in. */
+	(void)new PregateTopLevelWatcher(qApp);
+	ProbeNote("toplevel", "armed: every Show of a top-level widget is logged");
 }
 
 /* Arm the probe. Called from the constructor; the env vars are read once, and with OBS_PREGATE_UIPROBE unset

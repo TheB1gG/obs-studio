@@ -390,25 +390,29 @@ static void RestateMaxResRow(QCheckBox *autoBox, QComboBox *sizeBox, QComboBox *
 					    ? FpsEntryText(int(live.fps_num), live.fps_den ? int(live.fps_den) : 1)
 					    : QStringLiteral("?");
 
-	const bool on = autoBox->isChecked();
+	const bool auto_on = autoBox->isChecked();
 	if (sizeBox)
-		sizeBox->setEnabled(!on);
+		sizeBox->setEnabled(!auto_on);
 	if (fpsBox)
-		fpsBox->setEnabled(!on);
+		fpsBox->setEnabled(!auto_on);
 
 	/* With no mix there is nothing to answer from (obs_get_video_info failed), and the lists the card was
 	 * built with are the honest state - emptying them would take the row's offers away on a read that
 	 * simply could not be made. */
 	if (have) {
-		const QString shown_size = on ? (claimSize.isEmpty() ? session_size : claimSize) : QString();
-		const QString shown_fps = on ? (claimFps.isEmpty() ? session_fps : claimFps) : QString();
+		/* Auto reports the picture that runs. A stored claim behind Auto is not what the request
+		 * carries, so it must not masquerade as the session in the field. Without Auto the field is
+		 * the claim, and a repaired claim has to appear as it was repaired - leaving the old text
+		 * while the staged key moved is the same drift in the other direction (AGENTS 9.14). */
+		const QString shown_size = auto_on ? session_size : (claimSize.isEmpty() ? session_size : claimSize);
+		const QString shown_fps = auto_on ? session_fps : (claimFps.isEmpty() ? session_fps : claimFps);
 		FillMaxResSizeEntries(sizeBox, int(live.base_width), int(live.base_height), shown_size);
 		FillMaxResFpsEntries(fpsBox, int(live.fps_num), live.fps_den ? int(live.fps_den) : 1, shown_fps);
 	}
 
 	if (!info)
 		return;
-	info->setText(MaxResInfoText(on, session_size, session_fps, sizeBox ? sizeBox->currentText() : QString(),
+	info->setText(MaxResInfoText(auto_on, session_size, session_fps, sizeBox ? sizeBox->currentText() : QString(),
 				     fpsBox ? fpsBox->currentText() : QString(), claimState));
 }
 
@@ -2294,13 +2298,132 @@ void OBSBasicSettings::AskLadderRenditionConflicts(const std::string &id, const 
 	     id.c_str(), adopted);
 }
 
+/* The endpoint moved, so the answer this card holds is the OLD endpoint's, and the video tracks it displays
+ * are tracks of a connection this card no longer dials. RefreshDestinationLadderState already drops the
+ * fetched **document** when the ask signature moves (the address, the key, the claim and the tick, read by
+ * the request's own builder); the **renditions** did not go with it, and they are the half the card shows -
+ * DestinationRenditionDefs reads this dialog's staged rows first and falls back to the durable
+ * EncoderRefs::renditions and then to an origin sweep, so the old provider's video tracks came back through
+ * a tier the preview clear never reached. The report of 2026-12-23: "video tracks which need to be deleted
+ * after changing the endpoint. Currently they continue to stay."
+ *
+ * ONE CARD: the edit happened on this card's endpoint fields, so only its renditions are touched - another
+ * card's ladder is another card's answer, and a sweep over the pool would take definitions a second
+ * destination still uploads (AGENTS 9.16). STAGED like everything on this page: Apply writes the reference
+ * file, Cancel drops it, and the definitions the old ladder made stay in the pool either way - this removes
+ * the card's claim on them, never the defs (AGENTS 9.11).
+ *
+ * THE ASK, on the user's word of 2026-12-23: "If custom encoder configs were set and not only the normal
+ * golive api response taken in without any change ask the user if they want to clear the renditions or keep
+ * them." A row the fetch made in the provider's shape and recorded nothing about - no `diff`, no `conflicts`
+ * - IS that response and goes unasked; anything else carries a setting that is not the provider's, so the
+ * person is asked and keep is the default and the escape.
+ *
+ * LIMIT, stated rather than papered over: the durable tier has no row to read, so after a reopen the
+ * question is answered from the def's own origin, and a definition edited in an EARLIER session kept that
+ * origin - so an edit made before this dialog opened is not seen here and those renditions go without an
+ * ask. The staged tier, which is what a fetch in this session made, is exact.
+ */
+void OBSBasicSettings::ClearLadderRenditionsForEndpointChange(const std::string &id)
+{
+	const auto staged = destinationLadderRenditions.find(id);
+	std::vector<std::string> named;
+	bool custom = false;
+
+	if (staged != destinationLadderRenditions.end()) {
+		for (const LadderRendition &row : staged->second) {
+			if (!row.defId.empty())
+				named.push_back(row.defId);
+			/* "the normal golive api response taken in without any change" is a row whose fetch
+			 * recorded no difference of its own. Whether the row created a fresh def or matched an
+			 * identical one is reuse bookkeeping, not an edit: a provider row that landed on the
+			 * profile-seeded def of the same shape still carries only the provider's settings, so
+			 * it must clear silently. Only a recorded drift or conflict says the person changed
+			 * something here. */
+			if (!row.diff.empty() || row.conflicts)
+				custom = true;
+		}
+	} else {
+		named = destinationEdits.encoderRefs(id).renditions;
+		const EncoderPool &pool = destinationEdits.encoderPool();
+		const std::string own_origin = "provider:" + id;
+		for (const std::string &def_id : named) {
+			const EncoderDef *def = pool.find(def_id);
+			if (!def || def->origin != own_origin)
+				custom = true;
+		}
+	}
+
+	if (named.empty())
+		return;
+
+	const int count = static_cast<int>(named.size());
+	const StreamingDestination *card = destinationEdits.find(id);
+	const QString name = QString::fromStdString(card ? card->name : id);
+	const bool clear = !custom || AskKeepOrClearRenditions(name, count);
+
+	if (!clear) {
+		blog(LOG_INFO,
+		     "streaming destination '%s': its endpoint changed and it holds %d rendition(s) carrying "
+		     "settings of its own - the person chose to keep them",
+		     id.c_str(), count);
+		return;
+	}
+
+	destinationLadderRenditions.erase(id);
+	destinationEdits.setLadderRenditionRefs(id, {});
+	/* The picker's ITEMS are built once and RestateRenditionPicker rewrites their text without removing
+	 * any, so the list only drops the old renditions on the relayout pass - the one the route change
+	 * above already uses (RestateDestinationTrackAuthoring). markChanged is what lets Apply commit the
+	 * clearing: a staged change the page cannot commit is a card showing no tracks over a file that still
+	 * names them (AGENTS 9.14). */
+	RestateDestinationTracks(id, true, true);
+	blog(LOG_INFO,
+	     "streaming destination '%s': its endpoint changed, so the %d rendition(s) of the connection it "
+	     "used to dial are %s; the definitions they named stay in the pool",
+	     id.c_str(), count, custom ? "cleared, after being asked" : "cleared");
+}
+
+/* One question, two answers, parented to this dialog: AGENTS 3g's rule is that a helper whose path needs a
+ * widget is handed one by every caller, because a null parent is a null dereference on the calling thread
+ * and not a skip. */
+bool OBSBasicSettings::AskKeepOrClearRenditions(const QString &name, int count)
+{
+	QMessageBox box(this);
+	box.setObjectName(QStringLiteral("endpointRenditionDialog"));
+	box.setWindowTitle(QTStr("Basic.Settings.Stream.Destinations.EndpointChanged.Renditions.Title"));
+	box.setText(QTStr("Basic.Settings.Stream.Destinations.EndpointChanged.Renditions.Text").arg(name).arg(count));
+
+	QPushButton *const clear_button = box.addButton(
+		QTStr("Basic.Settings.Stream.Destinations.EndpointChanged.Renditions.Clear"), QMessageBox::AcceptRole);
+	QPushButton *const keep_button = box.addButton(
+		QTStr("Basic.Settings.Stream.Destinations.EndpointChanged.Renditions.Keep"), QMessageBox::RejectRole);
+	clear_button->setObjectName(QStringLiteral("endpointRenditionClear"));
+	keep_button->setObjectName(QStringLiteral("endpointRenditionKeep"));
+	/* Keep is the default and the escape, for the reason the conflict box states: the safe answer to "did
+	 * you mean to lose your settings?" is no, and a window closed by the manager answers its escape button
+	 * (AGENTS 9.10's chain). Both setters are QMessageBox's and NOT QDialog's - Qt 6's QDialog declares
+	 * neither, which is why the rest of the tree calls them on a message box (UIValidation.cpp,
+	 * OBSBasic_Dropfiles.cpp). */
+	box.setDefaultButton(keep_button);
+	box.setEscapeButton(keep_button);
+
+	box.exec();
+	return box.clickedButton() == clear_button;
+}
+
 /* The renditions of this card, as the pool knows them. The origin tag B2 wrote ("provider:<id>") is the whole
  * query: it says which destination's fetch made the def, and the def carries the provider's row name, so the
  * card's list is the provider's ladder - not a second copy of the document the app would have to keep in step.
  *
  * Two orders, one list: while this dialog holds the fetch's rows, their order is the provider's; after a reopen
  * the defs are still in the pool (Apply wrote them) and the pool's order is used. A def that is not a video def
- * cannot be a video rendition, so the kind is checked in both paths. */
+ * cannot be a video rendition, so the kind is checked in both paths.
+ *
+ * The three tiers answer in that order and the LAST one is a reconstruction, never an overruling: the origin
+ * tag says which fetch made a def, and a fetch that made it for a ladder the card no longer has made it for a
+ * connection this card does not dial. So the sweep runs only where the model has not answered the question -
+ * see the test at its foot. */
 std::vector<std::string> OBSBasicSettings::DestinationRenditionDefs(const std::string &id)
 {
 	const EncoderPool &pool = destinationEdits.encoderPool();
@@ -2347,13 +2470,68 @@ std::vector<std::string> OBSBasicSettings::DestinationRenditionDefs(const std::s
 				defs.push_back(did);
 		}
 	}
-	if (defs.empty()) {
+	if (defs.empty() && !destinationEdits.encoderRefs(id).renditionsStaged) {
+		/* A RECONSTRUCTION must not overrule an ANSWER, and `renditionsStaged` is the model saying it has
+		 * answered: the flag is set by every writer of the list - `setLadderRenditionRefs` for a staged one
+		 * and the refs parser for a key on disk - and it is written for an EMPTY list too, which is the whole
+		 * point of it (EncoderPool.hpp: a provider that stops sending renditions clears the card's stale one
+		 * instead of leaving the previous six behind as the proof the card is ladder-armed).
+		 *
+		 * Without this test the sweep put a cleared ladder straight back. Measured 2026-12-23 on the review
+		 * profile: the card whose endpoint moved from a built-in provider to the person's own RTMP/SRT/RIST
+		 * server cleared its five renditions - the log's "its endpoint changed, so the 5 rendition(s) of the
+		 * connection it used to dial are cleared" - its count line read "1 video, 1 audio" and its cost line
+		 * priced the shared stream encoder, and the picker still printed "all renditions: 1440p60 + 1080p60 +
+		 * 720p60 + 480p30 + 360p30", because the defs that fetch made were still in the pool under origin
+		 * "provider:<id>" and this tier read nothing but the origin. The same hole served the case the flag
+		 * was written for: a provider that answers with zero renditions kept showing the ones it used to
+		 * send. Both halves are the card claiming tracks of a connection it no longer dials.
+		 *
+		 * A card the model has never answered keeps the sweep - no reference file, or a file carrying no
+		 * `renditions` key, is the plain card's state, and there the origin tag really is the only thing that
+		 * says which defs a ladder made (the 2026-12-19 measurement in the durable tier's own comment). */
 		for (const EncoderDef &def : pool.defs()) {
 			if (def.kind == "video" && def.origin == origin)
 				defs.push_back(def.id);
 		}
 	}
 	return defs;
+}
+
+/* Which card claims this definition as one of its renditions, or an empty string when no card does -
+ * the eligibility half of the origin tag, read from the two lists that name renditions instead of from
+ * the tag. The tag answers "which fetch made this definition"; it cannot answer "does any card still
+ * upload it", and EncoderDefReasonsFor's ownership is that second question.
+ *
+ * Two measurements settled it. A fetch whose rendition matched a definition the card already had keeps
+ * that definition's origin, which is often another card's (2026-12-19), so the tag names the wrong
+ * owner. And after an endpoint change the clear removes the card's claim on the defs and leaves the defs
+ * in the pool (AGENTS 9.16: one definition can be what two cards upload), so five defs still tagged
+ * "provider:twitch" belonged to nobody - which the tag reported as five rows of a live ladder, and made
+ * them undeletable through the one predicate the cleanup sheet reads.
+ *
+ * The card list is walked in the order the page shows it, and the dialog's staged rows are the fallback:
+ * staging writes the durable list through setLadderRenditionRefs, so the two agree whenever a fetch ran,
+ * and a staged row that never reached it is still a claim. */
+std::string OBSBasicSettings::DestinationClaimingRendition(const std::string &defId) const
+{
+	if (defId.empty())
+		return {};
+
+	for (const StreamingDestination &dest : destinationEdits.destinations()) {
+		const auto refs = destinationEdits.encoderRefs(dest.id);
+		if (std::find(refs.renditions.begin(), refs.renditions.end(), defId) != refs.renditions.end())
+			return dest.id;
+	}
+
+	for (const auto &[cardId, rows] : destinationLadderRenditions) {
+		for (const LadderRendition &row : rows) {
+			if (row.defId == defId)
+				return cardId;
+		}
+	}
+
+	return {};
 }
 
 /* The line the picker shows while it is shut: every rendition of this card, by shape, in the provider's order.
@@ -3165,9 +3343,26 @@ void OBSBasicSettings::BuildDestinationTrackSettings(QWidget *host, QVBoxLayout 
 	 * self-contradiction AGENTS 9.20 refuses on the muxer's two colour layers. */
 	const EncoderShapeRequest storedLive = EncoderShapeRequest::fromLiveDef(*def);
 	auto liveRow = std::make_shared<EncoderShapeLiveRow>();
-	auto restate_shape = [read_shape, shapeNote, res_combo, fps_combo, storedCodec, canvasW, canvasH, sessionFpsNum,
-			      sessionFpsDen, liveRow, storedLive]() {
+	auto restate_shape = [read_shape, shapeNote, scale_combo, res_combo, fps_combo, storedCodec, storedShape,
+			      canvasW, canvasH, sessionFpsNum, sessionFpsDen, liveRow, storedLive]() {
 		const EncoderShapeRequest shape = read_shape();
+		/* The box and the sentence under it are ONE state, and this lambda is the only writer of both -
+		 * the pane's restateShape opens the same way for exactly this reason (AGENTS 9.19: one private
+		 * writer applies a state's whole visible set). What shipped here wrote the sentence and left the
+		 * filter box alone, so a card whose row names the session's own canvas read "Bicubic (Sharpened
+		 * scaling, 16 samples)" under "the downscale filter scales nothing" - the user's report of
+		 * 2026-12-22, and the reason the round that unified the rule across the surfaces is not done
+		 * until it reaches the third writer: a card builds its shape row here, not in the pane, and the
+		 * two only share the list builders and the sentence (9.14: one mechanism per computation, every
+		 * widget that states its answer).
+		 *
+		 * The row's own picture decides its own box: with the tick below armed the encoder scales to the
+		 * override and that row answers for it, through the writer in EncoderShapeBuildLiveRow, while
+		 * these three boxes stay the ladder row's match guard (AGENTS 9.13). The definition's stored
+		 * scaler is passed as the hidden data so a shut box writes no gpu_scale_type the definition did
+		 * not name - that would move the rendition's identity and spend a second encode (9.16). */
+		EncoderShapeApplyScaleAvailability(scale_combo, canvasW, canvasH, shape,
+						   QString::fromStdString(storedShape.scaleType));
 		/* The encode this row describes is a stream encoder, which is the noun the sentence uses. The
 		 * numbers themselves come from the definition or from the session: nothing reads the retired
 		 * [AdvOut] rescale family any more (EncoderShapeSource, EncoderPool.hpp). */
@@ -3477,6 +3672,170 @@ static void gateGoLiveMessage(const QPointer<QWidget> &row, bool shown)
 	row->setVisible(shown && label && !label->text().isEmpty());
 }
 
+/* The provider-shaped JSON that is this card's ladder, and the file it came from. One function writes both
+ * halves of what the person sees - the row's visibility and its verdict line - from the staged model alone,
+ * because the states the card has to get right ("does this connection run a ladder of its own", "which file
+ * is it") move under the fingers: the endpoint choice, a picked provider, the import, the Remove button, and
+ * a Cancel that never reaches Apply. Read from destinationEdits, never from the profile - a card describes the
+ * stream as the dialog has it (AGENTS 9.1). */
+void OBSBasicSettings::RestateDestinationLadderImport(const std::string &id)
+{
+	const auto widgets = destinationLadderWidgets.find(id);
+	if (widgets == destinationLadderWidgets.end())
+		return;
+
+	/* A provider card hides the row: there the provider authors the ladder, and a stored document beside a
+	 * live GetClientConfiguration request is the state that outranked the provider in the 2026-11-22
+	 * session. Built and restated, never conditionally constructed (AGENTS 9.2). */
+	const bool custom = destinationEdits.isCustomEndpoint(id);
+	if (widgets->second.import_row)
+		widgets->second.import_row->setVisible(custom);
+
+	const auto state = destinationEdits.multitrackLadderDocumentState(id);
+	const std::string source = destinationEdits.multitrackLadderDocumentSource(id);
+	const size_t renditions = destinationEdits.ladderDocumentRenditionCount(id);
+
+	/* Nothing to take away until something is in hand - the field's text is not, because a typed path is a
+	 * request, not a state, until the file behind it has been read and accepted. */
+	if (widgets->second.import_clear)
+		widgets->second.import_clear->setEnabled(state != StreamingDestinations::LadderDocumentState::None);
+
+	if (!custom || !widgets->second.import_state)
+		return;
+
+	QLabel *line = widgets->second.import_state.data();
+	if (state == StreamingDestinations::LadderDocumentState::Usable) {
+		const std::string document = destinationEdits.configString(id, "MultitrackVideoConfigOverride", "");
+		line->setText(QTStr("Basic.Settings.Stream.Destinations.Tracks.LadderImport.Usable")
+				      .arg(QString::fromStdString(source))
+				      .arg(document.size())
+				      .arg(static_cast<qulonglong>(renditions)));
+	} else if (!source.empty()) {
+		/* A file named with no ladder behind it: the half-written state the retired box left profiles
+		 * in (AGENTS 9.11), stated rather than shown as though the card held a ladder. */
+		line->setText(QTStr("Basic.Settings.Stream.Destinations.Tracks.LadderImport.NotALadder")
+				      .arg(QString::fromStdString(source)));
+	} else {
+		line->setText(QString());
+	}
+	/* A line that shows because it has something to say - the rule the address row's refusal already
+	 * follows, so a card with no import carries no empty row of its own. */
+	gateGoLiveMessage(widgets->second.import_state, true);
+}
+
+/* One refusal, said twice: on the row for the person standing at it, and in the log for the session that is
+ * read afterwards (AGENTS 9.14: a request that cannot be honoured is spoken; AGENTS 9.11: a session must be
+ * readable from its log). Nothing is written by any of them, so a Cancel after a refusal leaves the profile
+ * exactly as it was - which is what makes the refused import safe to leave on screen. */
+static void refuseLadderImport(const std::string &id, const QPointer<QLabel> &line, const QString &path,
+			       const char *phrase, const char *why)
+{
+	blog(LOG_WARNING, "streaming destination '%s': the ladder file '%s' %s, so no ladder was imported", id.c_str(),
+	     qPrintable(path), why);
+	if (line) {
+		line->setText(QTStr(phrase).arg(path));
+		line->setVisible(true);
+	}
+}
+
+bool OBSBasicSettings::ImportDestinationLadder(const std::string &id, const QString &path)
+{
+	/* find(), never operator[]: the subscript would fabricate a widgets entry for an id this page does not
+	 * have, and every restatement loop would then walk a card that does not exist (AGENTS 8 rule 3). */
+	QPointer<QLabel> line;
+	if (const auto widgets = destinationLadderWidgets.find(id); widgets != destinationLadderWidgets.end())
+		line = widgets->second.import_state;
+
+	const QString wanted = path.trimmed();
+	if (wanted.isEmpty())
+		return false;
+
+	QFile file(wanted);
+	if (!file.open(QIODevice::ReadOnly)) {
+		refuseLadderImport(id, line, wanted,
+				   "Basic.Settings.Stream.Destinations.Tracks.LadderImport.Unreadable",
+				   "could not be read");
+		return false;
+	}
+	const QByteArray bytes = file.readAll();
+	const std::string document = QString::fromUtf8(bytes).toUtf8().toStdString();
+
+	/* The same verdict the prepare will act on: the parser behind hasMultitrackLadder() and
+	 * create_video_encoders(), not a second rule of the card's own (AGENTS 9.14: one mechanism per
+	 * computation, or the control accepts what the session later refuses). Two refusals, both named,
+	 * because "that is not JSON" and "that JSON is not a ladder" are different things to go and fix - and
+	 * a silent no-op would leave the person staring at a card that says nothing. */
+	switch (StreamingDestinations::ladderDocumentStateOf(document)) {
+	case StreamingDestinations::LadderDocumentState::None:
+		refuseLadderImport(id, line, wanted, "Basic.Settings.Stream.Destinations.Tracks.LadderImport.NotJson",
+				   "is not a JSON object");
+		return false;
+	case StreamingDestinations::LadderDocumentState::NotALadder:
+		refuseLadderImport(id, line, wanted,
+				   "Basic.Settings.Stream.Destinations.Tracks.LadderImport.NotALadder",
+				   "carries no encoder configurations, so it is not a ladder and arms nothing");
+		return false;
+	case StreamingDestinations::LadderDocumentState::Usable:
+		break;
+	}
+
+	const size_t renditions = StreamingDestinations::ladderDocumentRenditionCountOf(document);
+
+	/* A document that is a ladder is a ladder this connection uploads - and the key that arms the session
+	 * for it is the card's own Go-Live tick: hasMultitrackLadder() is the tick AND a source. An import that
+	 * left the tick at its endpoint default - off, for a hand-typed server with nothing to ask - would put
+	 * the document on the card and the profile's one encode on the wire, which is the AGENTS 9.14 lie this
+	 * control exists to close. The tick is written because handing OBS a ladder *is* the decision to run a
+	 * multitrack session; the person can still take it back with the tick itself. */
+	destinationEdits.setConfigBool(id, "EnableMultitrackVideo", true);
+	destinationEdits.setMultitrackLadderDocument(id, document, wanted.toStdString());
+
+	/* One sentence, both numbers: the bytes stored and the renditions the card counts, which is the number
+	 * a prepare attaches one video encoder to each of (AGENTS 9.11: the session must be readable from its
+	 * log). The path is not a secret, and the document holds none - the publish key is the answer to a
+	 * request an imported ladder makes no request for. */
+	blog(LOG_INFO,
+	     "streaming destination '%s': imported a provider ladder from '%s' (%lld bytes, %zu video "
+	     "rendition(s), no provider request)",
+	     id.c_str(), qPrintable(wanted), static_cast<long long>(bytes.size()), renditions);
+
+	/* Restate everything the ladder is a function of, in place: the rows and their authoring buttons (the
+	 * route moves - the renditions are the video now, so Add Video Track steps aside, AGENTS 9.13), the
+	 * ladder note and the cost line, the provider controls, and this row's own verdict. **No provider ask
+	 * is armed**: an import is not a change the provider should hear about, and a card with a file and no
+	 * address has no one to call (AGENTS 9.14). Nothing here rebuilds the page - the card runs its own
+	 * closures, which is what a staged edit does (AGENTS 9.12). */
+	RestateDestinationTracks(id);
+	RefreshDestinationLadderState(id, true, false);
+	RefreshDestinationLadderNote(id);
+	RestateDestinationLadderImport(id);
+	return true;
+}
+
+void OBSBasicSettings::ClearDestinationLadderImport(const std::string &id)
+{
+	const auto state = destinationEdits.multitrackLadderDocumentState(id);
+	const std::string source = destinationEdits.multitrackLadderDocumentSource(id);
+	if (state == StreamingDestinations::LadderDocumentState::None && source.empty())
+		return;
+
+	destinationEdits.clearMultitrackLadderDocument(id);
+
+	/* The Go-Live tick stays where the person put it: it is their switch, and a Remove that quietly
+	 * retired it would be AGENTS 9.11's deletion of a user feature. The card already states, in its own
+	 * words, that there is no provider to ask - and with no source left, hasMultitrackLadder() is false,
+	 * so the connection runs the tracks on its rows whatever the tick says. */
+	blog(LOG_INFO,
+	     "streaming destination '%s': the imported ladder from '%s' was removed, so this card uploads the "
+	     "tracks on its own rows again",
+	     id.c_str(), source.empty() ? "(unnamed)" : source.c_str());
+
+	RestateDestinationTracks(id);
+	RefreshDestinationLadderState(id, true, false);
+	RefreshDestinationLadderNote(id);
+	RestateDestinationLadderImport(id);
+}
+
 void OBSBasicSettings::RefreshDestinationLadderState(const std::string &id, bool fromEdit, bool armFetch)
 {
 	const auto widgets = destinationLadderWidgets.find(id);
@@ -3484,6 +3843,13 @@ void OBSBasicSettings::RefreshDestinationLadderState(const std::string &id, bool
 		return;
 
 	const QString address = QString::fromStdString(destinationEdits.multitrackLadderAddress(id));
+
+	/* The ladder-import row reads the same endpoint this line resolves, so it is restated here: the row's
+	 * whole rule is "is this the person's own server or a provider OBS ships", and that is exactly what the
+	 * endpoint choice, the provider pick and the server field change (AGENTS 9.1: one derived state, one
+	 * owner, restated on every change of the values it derives from - never remembered from the moment the
+	 * page opened). Idempotent, so the card build that also calls it costs nothing. */
+	RestateDestinationLadderImport(id);
 
 	/* The address the service ships, read from the service the model resolves (a staged endpoint included).
 	 * It is what an unticked box falls back to, what the field's greyed placeholder shows, and what the
@@ -3692,6 +4058,12 @@ void OBSBasicSettings::RefreshDestinationLadderState(const std::string &id, bool
 		if (asked == destinationLadderAskSignatures.end() || asked->second != signature) {
 			destinationEdits.clearLadderPreview(id);
 			destinationLadderPreviews.erase(id);
+			/* The document was the half that already went. The renditions are the half the card SHOWS,
+			 * and they survived it through two fallback tiers, so the old provider's video tracks stayed
+			 * on the card of a connection it no longer dials - the report of 2026-12-23. They go with the
+			 * document, one card at a time, and a rendition carrying settings of the person's own is
+			 * asked for first (ClearLadderRenditionsForEndpointChange). */
+			ClearLadderRenditionsForEndpointChange(id);
 		}
 		/* A typed field does not ask per keystroke: it asks at its commit, the Enter press or the
 		 * moment the keyboard leaves it (the endpoint editor passes armFetch=false for its textChanged
@@ -3709,6 +4081,9 @@ void OBSBasicSettings::NoteLadderAsk(const std::string &id, size_t signature)
 	destinationLadderAskAt[id] = ladderAskClock.elapsed();
 	destinationLadderAskCount[id]++;
 	destinationLadderAskHeld.erase(id);
+	/* The card is asking, so any earlier refusal is history: clear it so the same state returning after
+	 * this request is reported rather than deduplicated away (see NoteLadderAskRefusal). */
+	destinationLadderAskRefusals.erase(id);
 }
 
 void OBSBasicSettings::NoteLadderAnswered(const std::string &id, size_t signature)
@@ -3719,6 +4094,27 @@ void OBSBasicSettings::NoteLadderAnswered(const std::string &id, size_t signatur
 	 * memory must not make the following real change wait behind a request that never happened. */
 	destinationLadderAskSignatures[id] = signature;
 	destinationLadderAskHeld.erase(id);
+}
+
+/* Which guard refused this card, said out loud once per change of the reason.
+ *
+ * RunAutoLadderFetch refuses a request the card is not in a state to make, and every one of those guards
+ * returned false with no word - so a card that never dialled its provider was indistinguishable, from the
+ * log, from a card whose provider never answered, from a card whose address is empty, and from a card whose
+ * Go-Live tick is off. The user's report of 2026-12-19 ("I enable the golive api and still see the old
+ * settings") could only be read by attaching a debugger. AGENTS 9.14 makes the refusal a thing that is
+ * spoken, and AGENTS 9.1's one-read rule gives the sentence one home: this function, called by the guards.
+ *
+ * Deduplicated on the reason, not on the timestamp: the arm path runs per keystroke of a typed field, and a
+ * line per arm is the flood AGENTS 9.16 refuses. NoteLadderAsk clears the entry, so a refusal that returns
+ * after a real ask is reported again rather than being swallowed as a repeat. */
+void OBSBasicSettings::NoteLadderAskRefusal(const std::string &id, const char *why)
+{
+	const auto at = destinationLadderAskRefusals.find(id);
+	if (at != destinationLadderAskRefusals.end() && at->second == QString::fromUtf8(why))
+		return;
+	destinationLadderAskRefusals[id] = QString::fromUtf8(why);
+	blog(LOG_INFO, "streaming destination '%s': the ladder ask is refused - %s", id.c_str(), why);
 }
 
 /* The signature of the question the card would ask **now**, from the staged model: the endpoint it dials,
@@ -3801,16 +4197,21 @@ void OBSBasicSettings::RequestLadderFetchForDestination(const std::string &id, i
  * a press and an automatic ask cannot disagree about where the request goes (AGENTS 9.1). */
 bool OBSBasicSettings::RunAutoLadderFetch(const std::string &id, const char *reason)
 {
-	if (loading)
+	if (loading) {
+		NoteLadderAskRefusal(id, "the settings page is still loading");
 		return false;
+	}
 
 	const auto widgets = destinationLadderWidgets.find(id);
-	if (widgets == destinationLadderWidgets.end())
+	if (widgets == destinationLadderWidgets.end()) {
+		NoteLadderAskRefusal(id, "the card has no widgets - the page rebuilt underneath the ask");
 		return false;
+	}
 
 	/* A request is already on the wire: the answer to the newest claim is the one worth showing, so
 	 * queue the timer again instead of sending a second request beside the first. */
 	if (destinationLadderFetchInFlight.count(id)) {
+		NoteLadderAskRefusal(id, "a request is already on the wire; the newest claim is re-armed behind it");
 		RequestLadderFetchForDestination(id);
 		return false;
 	}
@@ -3818,25 +4219,37 @@ bool OBSBasicSettings::RunAutoLadderFetch(const std::string &id, const char *rea
 	/* A destination the card switched off uploads nothing, so its ladder costs a request for a stream
 	 * that will not happen; multitrackEnabled is the same read that arms the session. */
 	const StreamingDestination *dest = destinationEdits.find(id);
-	if (!dest || !dest->enabled)
+	if (!dest || !dest->enabled) {
+		NoteLadderAskRefusal(id, "the destination is switched off");
 		return false;
-	if (!destinationEdits.multitrackEnabled(id))
+	}
+	if (!destinationEdits.multitrackEnabled(id)) {
+		NoteLadderAskRefusal(id, "the Go-Live API is switched off for this destination");
 		return false;
+	}
 
 	const QString url = QString::fromStdString(destinationEdits.multitrackLadderAddress(id));
-	if (url.isEmpty())
+	if (url.isEmpty()) {
+		NoteLadderAskRefusal(id, "this destination carries no provider address to ask");
 		return false;
+	}
 
 	/* The key travels in the request body (AGENTS 9.3), and a provider refuses a request that carries
 	 * none. A card whose key line is empty is a card the user has not finished: the refusal it would
 	 * get lands on the card as though they had asked for it. */
 	OBSService service = destinationEdits.createService(id);
-	if (!service)
+	if (!service) {
+		NoteLadderAskRefusal(
+			id, "the destination has no endpoint: no service of its own, and it follows no default");
 		return false;
+	}
 	{
 		OBSDataAutoRelease settings = obs_service_get_settings(service.Get());
-		if (QString::fromUtf8(obs_data_get_string(settings, "key")).isEmpty())
+		if (QString::fromUtf8(obs_data_get_string(settings, "key")).isEmpty()) {
+			NoteLadderAskRefusal(
+				id, "the stream key is empty, and a provider refuses a request that carries none");
 			return false;
+		}
 	}
 
 	/* Two belts between the guards and the wire, for the provider's own budget. A ladder request leaves
@@ -5078,8 +5491,18 @@ void OBSBasicSettings::RebuildDestinationBlocks()
 				 * is stated there (AGENTS 3e's one owner, protocolAllowsMultiTrackAudio). The reference list
 				 * is swept on load with the button (AGENTS 9.5). Recording cards keep theirs:
 				 * PrepareExtraRecording really does create one audio encoder per def it names. */
+				/* Parented at construction, and the reason is a window, not ownership: `setVisible` runs while this button
+			 * has **no parent yet** - it is placed in the video row's layout 35 lines down - and showing a
+			 * parentless widget shows *that widget's window*. Measured from outside the process on 2026-12-23
+			 * (the census: a 129x60 top-level titled `obs64`, alive 100 ms) and named from inside by the
+			 * probe's top-level witness: `SHOW class='QPushButton' obj='destTrackAddVideo_twitch' qparent='-'`,
+			 * 656 ms before the dialog's own HWND existed - the small black window the user reported as soon as
+			 * Settings is pressed. Parented, the same `setVisible` only sets a flag on a child of the dialog,
+			 * and `insertWidget` below reparents it into the row exactly as before. AGENTS 9.19 says the visible
+			 * state is written by hand because construction is not a transition; the hand must not be writing to
+			 * a window while it does. */
 				auto addVideo = new QPushButton(
-					QTStr("Basic.Settings.Stream.Destinations.Encoder.Tracks.AddVideo"));
+					QTStr("Basic.Settings.Stream.Destinations.Encoder.Tracks.AddVideo"), this);
 				addVideo->setObjectName(QStringLiteral("destTrackAddVideo_") + qid);
 				addVideo->setEnabled(usable_pool);
 				/* The route rule, the same one the row's Remove follows: under an armed ladder the session
@@ -5130,6 +5553,116 @@ void OBSBasicSettings::RebuildDestinationBlocks()
 					addH->addWidget(addVideo);
 				addH->addStretch();
 				body->addWidget(addBar);
+
+				/* The second authoring route for what this connection uploads, and the only one
+				 * a card with no provider to ask has: the person hands this card a
+				 * GetClientConfiguration answer saved as JSON - or one they wrote by hand in that
+				 * shape - and the document becomes the connection's video, one track per
+				 * encoder_configurations entry. The first route is the Add button above, which
+				 * makes a definition of the card's own; the two are alternatives because the
+				 * session has two routes: create_video_encoders walks the document, the plain
+				 * branch resolves the card's own list (AGENTS 9.13's one rule per wire).
+				 *
+				 * Built for EVERY card, shown by StreamingDestinations::isCustomEndpoint in
+				 * RestateDestinationLadderImport (AGENTS 9.2): a destination acquires its endpoint
+				 * after the page opened, so a row constructed only for a hand-typed endpoint at
+				 * build time could never be shown for the one typed next - and the same row on a
+				 * provider card is the state that outranked a live GetClientConfiguration request
+				 * in the 2026-11-22 session. The key it writes is the one AGENTS 9.11 kept the
+				 * reader of when the Stream tab's expert JSON box was retired: the value survived,
+				 * the widget never arrived.
+				 *
+				 * The field is editable rather than a read-out beside a button, on purpose: the
+				 * picker is an OS modal the harness cannot drive and a keyboard-only person should
+				 * not have to fight, and AGENTS 9.14 asks that a typed field arm its effect at the
+				 * commit - editingFinished, not per keystroke, so pasting a long path is one read
+				 * of one file. */
+				/* Created once per card and parented to the **section body**, not to `body`: `body`
+				 * here is tracksTableLayout, the one layout the rebuild closure empties, and a control
+				 * that lives in it is destroyed by every route change - which would take the path the
+				 * person just typed with it, and re-run its connects on each pass (AGENTS 9.12: what a
+				 * rebuild clears is the layout it owns, never a container it shares; the widgets that
+				 * outlive a rebuild - the ladder's note, the overlay row - are the section body's). The
+				 * registry is the guard: a rebuild finds the row it made before and reuses it, and a page
+				 * rebuild that took the card away nulls the QPointers, so the next build makes a new
+				 * one (AGENTS 8 rule 3). */
+				QWidget *importRow = destinationLadderWidgets[id].import_row;
+				QLineEdit *importPath = destinationLadderWidgets[id].import_path;
+				QPushButton *importButton = destinationLadderWidgets[id].import_button;
+				QPushButton *importClear = destinationLadderWidgets[id].import_clear;
+				QLabel *importState = destinationLadderWidgets[id].import_state;
+
+				if (!importRow) {
+					importRow = new QWidget;
+					importRow->setObjectName(QStringLiteral("destLadderImportRow_") + qid);
+					auto importH = new QHBoxLayout(importRow);
+					importH->setContentsMargins(0, 0, 0, 0);
+					importH->setSpacing(6);
+
+					importPath = new QLineEdit;
+					importPath->setObjectName(QStringLiteral("destLadderImportPath_") + qid);
+					importPath->setPlaceholderText(QTStr(
+						"Basic.Settings.Stream.Destinations.Tracks.LadderImport.PathPlaceholder"));
+					importPath->setToolTip(QTStr(
+						"Basic.Settings.Stream.Destinations.Tracks.LadderImport.Path.ToolTip"));
+					importH->addWidget(importPath, 1);
+
+					importButton = new QPushButton(
+						QTStr("Basic.Settings.Stream.Destinations.Tracks.LadderImport.Button"));
+					importButton->setObjectName(QStringLiteral("destLadderImportButton_") + qid);
+					importButton->setToolTip(QTStr(
+						"Basic.Settings.Stream.Destinations.Tracks.LadderImport.Button.ToolTip"));
+					importH->addWidget(importButton);
+
+					importClear = new QPushButton(
+						QTStr("Basic.Settings.Stream.Destinations.Tracks.LadderImport.Clear"));
+					importClear->setObjectName(QStringLiteral("destLadderImportClearButton_") +
+								   qid);
+					importClear->setToolTip(QTStr(
+						"Basic.Settings.Stream.Destinations.Tracks.LadderImport.Clear.ToolTip"));
+					importH->addWidget(importClear);
+
+					importState = SecondaryLabel(QString());
+					importState->setObjectName(QStringLiteral("destLadderImportState_") + qid);
+					importState->setWordWrap(true);
+
+					destinationLadderWidgets[id].import_row = importRow;
+					destinationLadderWidgets[id].import_path = importPath;
+					destinationLadderWidgets[id].import_button = importButton;
+					destinationLadderWidgets[id].import_clear = importClear;
+					destinationLadderWidgets[id].import_state = importState;
+
+					connect(importButton, &QPushButton::clicked, this, [this, id, importPath]() {
+						/* A cancelled picker writes nothing - not the field, not the model,
+						 * not the log (the gate asserts all three). */
+						const QString picked = QFileDialog::getOpenFileName(
+							this,
+							QTStr("Basic.Settings.Stream.Destinations.Tracks.LadderImport.Pick"),
+							importPath->text(),
+							QTStr("Basic.Settings.Stream.Destinations.Tracks.LadderImport.Filter"));
+						if (picked.isEmpty())
+							return;
+						importPath->setText(picked);
+						ImportDestinationLadder(id, picked);
+					});
+					connect(importClear, &QPushButton::clicked, this, [this, id, importPath]() {
+						importPath->clear();
+						ClearDestinationLadderImport(id);
+					});
+					connect(importPath, &QLineEdit::editingFinished, this,
+						[this, id, importPath]() {
+							ImportDestinationLadder(id, importPath->text());
+						});
+
+					tracksSection->bodyLayout()->addWidget(importRow);
+					tracksSection->bodyLayout()->addWidget(importState);
+				}
+
+				/* Construction is not a transition, and neither is a rebuild that reuses the row
+				 * (AGENTS 9.19): the visibility and the verdict are written from the model on every pass,
+				 * so a profile that already carries an imported ladder shows it on the first open, when no
+				 * signal has fired and no button has been pressed. */
+				RestateDestinationLadderImport(id);
 
 				auto note = SecondaryLabel(QString());
 				note->setObjectName(QStringLiteral("destTrackNote_") + qid);
@@ -7762,6 +8295,7 @@ void OBSBasicSettings::PruneDestinationDialogState(const std::string &id)
 	erase_from(destinationLadderAskCount);
 	erase_from(destinationLadderAskHeld);
 	erase_from(destinationLadderAskReasons);
+	erase_from(destinationLadderAskRefusals);
 	erase_from(destinationLadderRetriedAsk);
 	erase_from(destinationLadderFailures);
 	erase_from(destinationLadderCacheStates);
@@ -7949,6 +8483,15 @@ OBSBasicSettings::MaxResClaimState OBSBasicSettings::FollowStaleMaxResClaim(cons
 	 * the user's follows, so the ladder line and its count drop together rather than one of them (AGENTS 9.1). */
 	destinationEdits.clearLadderPreview(id);
 	destinationLadderPreviews.erase(id);
+
+	/* The repair wrote the staged model, so the page now holds a value the profile does not. This is a
+	 * value edit and must not take the card-rebuild path of MarkDestinationsChanged (AGENTS 9.12); Apply
+	 * has to be able to commit the repaired claim and restamped provenance (AGENTS 9.14). The load pass
+	 * disables Apply after it finishes, so arm the button on the next event-loop turn instead of letting
+	 * construction erase a repair nobody has confirmed. */
+	destinationsChanged = true;
+	QTimer::singleShot(0, this, [this]() { EnableApplyButton(true); });
+
 	/* A whole value, not a keystroke: the claim moved, so the ask moves with it (AGENTS 9.14). The card's
 	 * own re-arm merges this with the page's open-time dialling, so a follow costs one request. */
 	RequestLadderFetchForDestination(id);

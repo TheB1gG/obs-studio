@@ -726,6 +726,45 @@ public:
 	 * read must not fault on a shape it did not expect - the asymmetry t44 pins for the fetch. */
 	size_t ladderDocumentRenditionCount(std::string_view id) const;
 	size_t ladderFileRenditionCount(std::string_view id) const;
+
+	/* A ladder document judged from its own text, with no destination and no profile in the way: the
+	 * same parser the session reads (ladderDocumentOf - which unwraps the {"text":"…"} shape the retired
+	 * Stream-tab box wrote and requires a non-empty encoder_configurations), so the control that accepts a
+	 * file and the code that runs it cannot disagree about what a ladder is (AGENTS 9.14: one mechanism per
+	 * computation). The import control classifies with these before it writes anything, and the card's
+	 * state line and the gate case read the same verdict the prepare will act on. */
+	static LadderDocumentState ladderDocumentStateOf(const std::string &document);
+	static size_t ladderDocumentRenditionCountOf(const std::string &document);
+
+	/* The per-destination ladder import - the provider-shaped JSON a person hands this card.
+	 *
+	 * It is the authoring surface of a key this fork has always **read** and never **offered**: the Stream
+	 * tab's expert JSON box was retired together with its widget (AGENTS 9.11 keeps its reader because the
+	 * value was the only way to express the setting), and since then the only way to give a hand-typed
+	 * endpoint a ladder was to edit basic.ini by hand. The document lands in this destination's
+	 * MultitrackVideoConfigOverride - the key BasicOutputHandler feeds as custom_config when the destination
+	 * carries no provider address to ask, behind the developer-mode file and behind the provider - and the
+	 * path it came from lands in MultitrackVideoConfigOverrideSource, which is display only: a path names a
+	 * machine (AGENTS 9.21), so nothing that decides a stream reads it.
+	 *
+	 * Only a custom endpoint is offered this control (isCustomEndpoint). Where a provider ships the
+	 * ladder, the provider is its author, and a stored document beside it is exactly the state that
+	 * outranked a live GetClientConfiguration request in the 2026-11-22 session.
+	 *
+	 * Clearing stores the empty string rather than removing the key: the config API has no erase, and
+	 * every reader of this key already treats an empty value as absent (ladderDocumentStateOf answers
+	 * None), which is the one state the card, the cost line and the session have to agree on. */
+	void setMultitrackLadderDocument(std::string_view id, const std::string &document,
+					 const std::string &source_path);
+	void clearMultitrackLadderDocument(std::string_view id);
+	std::string multitrackLadderDocumentSource(std::string_view id) const;
+
+	/* Is this destination's endpoint one the person typed, rather than a provider OBS ships? The predicate
+	 * that owns the ladder-import control's visibility (AGENTS 9.2: the row is built for every card and
+	 * shown by this rule, never by a build-time test of the endpoint). A destination with no endpoint yet
+	 * counts as custom: it is not a predefined service, and the entry it becomes is the own-server one -
+	 * the same card the two Add buttons already author tracks for. */
+	bool isCustomEndpoint(std::string_view id) const;
 	/* The ladder this dialog's card fetched from its provider, as the staged model holds it: the
 	 * provider's document, in memory with the dialog as its life, never written to the profile. A fourth
 	 * home, and the one the counts read first - it is the answer to the claim the card carries now, and

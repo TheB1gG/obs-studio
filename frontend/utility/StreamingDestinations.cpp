@@ -1475,23 +1475,12 @@ std::optional<nlohmann::ordered_json> ladderDocumentOf(const char *raw)
 StreamingDestinations::LadderDocumentState
 StreamingDestinations::multitrackLadderDocumentState(std::string_view id) const
 {
-	/* Read as a pointer and handed to the parser, never into a std::string at the call: a null from the
-	 * config layer into a string is the fault class the ladder-file read names. */
-	const std::optional<nlohmann::ordered_json> doc =
-		ladderDocumentOf(configString(id, "MultitrackVideoConfigOverride", ""));
-	if (!doc)
-		return LadderDocumentState::None;
-
-	/* encoder_configurations is what makes a document a ladder: create_video_encoders() refuses a document
-	 * without it ("MultitrackVideoOutput: Missing video encoder configurations"), so arming from one leaves
-	 * the destination unprepared and the session streaming plainly - with the profile's encoder and the
-	 * profile's key - which is the 2026-11-22 session. Refusing it here is what makes the log name the
-	 * reason (AGENTS 9.11) instead of hiding a fallback. */
-	const auto it = doc->find("encoder_configurations");
-	if (it == doc->end() || !it->is_array() || it->empty())
-		return LadderDocumentState::NotALadder;
-
-	return LadderDocumentState::Usable;
+	/* Read as a pointer and handed to the text form, never into a std::string at the call: a null from the
+	 * config layer into a string is the fault class the ladder-file read names. The verdict itself belongs
+	 * to ladderDocumentStateOf() - the function the import control asks the same question with - so a file
+	 * the card accepted can never be a document the session refuses (AGENTS 9.14). */
+	const char *raw = configString(id, "MultitrackVideoConfigOverride", "");
+	return ladderDocumentStateOf(raw ? raw : "");
 }
 
 std::string StreamingDestinations::multitrackLadderDocument(std::string_view id) const
@@ -1530,21 +1519,82 @@ static size_t countDocumentRenditions(const std::string &text)
 	return it->size();
 }
 
+StreamingDestinations::LadderDocumentState StreamingDestinations::ladderDocumentStateOf(const std::string &document)
+{
+	const std::optional<nlohmann::ordered_json> doc = ladderDocumentOf(document.c_str());
+	if (!doc)
+		return LadderDocumentState::None;
+
+	/* encoder_configurations is what makes a document a ladder: create_video_encoders() refuses a document
+	 * without it ("MultitrackVideoOutput: Missing video encoder configurations"), so arming from one leaves
+	 * the destination unprepared and the session streaming plainly - with the profile's encoder and the
+	 * profile's key - which is the 2026-11-22 session. Refusing it here is what makes the log name the
+	 * reason (AGENTS 9.11) instead of hiding a fallback, and it is what lets the import control refuse a
+	 * file the moment the person points at it: the answer they get on the card and the answer the prepare
+	 * acts on are computed by this one function. */
+	const auto it = doc->find("encoder_configurations");
+	if (it == doc->end() || !it->is_array() || it->empty())
+		return LadderDocumentState::NotALadder;
+
+	return LadderDocumentState::Usable;
+}
+
+size_t StreamingDestinations::ladderDocumentRenditionCountOf(const std::string &document)
+{
+	return countDocumentRenditions(document);
+}
+
+void StreamingDestinations::setMultitrackLadderDocument(std::string_view id, const std::string &document,
+							const std::string &source_path)
+{
+	/* Stored **compact**, never as the file was written. The value lives in an INI, which has no multi-line
+	 * form: the provider's own answer saved from a browser is pretty-printed, and storing those newlines
+	 * would write a key whose value ends at the first line break - the reader would then answer None for a
+	 * document the card had just accepted, which is the 2026-11-22 half-read again (AGENTS 9.11). The
+	 * parse-and-dump is the one this file's own reader does (ladderDocumentOf, wrapper included), so the
+	 * bytes stored are the bytes a prepare forwards as custom_config (AGENTS 9.14: one mechanism). What
+	 * cannot be parsed is stored untouched: this function is not the validator - the caller classified with
+	 * ladderDocumentStateOf() before reaching here, and a defensive pass-through must not be a silent drop. */
+	const std::optional<nlohmann::ordered_json> parsed = ladderDocumentOf(document.c_str());
+	setConfigString(id, "MultitrackVideoConfigOverride", parsed ? parsed->dump().c_str() : document.c_str());
+	setConfigString(id, "MultitrackVideoConfigOverrideSource", source_path.c_str());
+}
+
+void StreamingDestinations::clearMultitrackLadderDocument(std::string_view id)
+{
+	/* Both keys, or the card goes on naming a file whose ladder is gone (AGENTS 9.5: a cleared thing sweeps
+	 * what described it). The empty string is the only erasure this config API has, and it is a real one
+	 * here: ladderDocumentOf() answers nullopt for it, so the state reaches None and the destination stops
+	 * being a ladder card for the card, the cost line, the pool and the session alike. */
+	setConfigString(id, "MultitrackVideoConfigOverride", "");
+	setConfigString(id, "MultitrackVideoConfigOverrideSource", "");
+}
+
+std::string StreamingDestinations::multitrackLadderDocumentSource(std::string_view id) const
+{
+	/* Read as a pointer: the null-from-the-config-layer into a std::string is the fault this file's
+	 * ladder-file read names, and this key is read by a widget on every restatement. */
+	const char *source = configString(id, "MultitrackVideoConfigOverrideSource", "");
+	return source ? source : "";
+}
+
+bool StreamingDestinations::isCustomEndpoint(std::string_view id) const
+{
+	/* The resolved endpoint, which is the staged edit while the dialog holds one (serviceLookup's order:
+	 * staged, own file, profile file) - so a card the person has just switched to "a provider OBS knows"
+	 * stops offering the import on the keystroke that did it, and the row is not decided by the endpoint
+	 * that happened to be there when the page opened (AGENTS 9.1, AGENTS 9.2). */
+	const ServiceEndpoint endpoint = serviceEndpoint(id);
+	return endpoint.type.empty() || endpoint.type == "rtmp_custom";
+}
+
 size_t StreamingDestinations::ladderDocumentRenditionCount(std::string_view id) const
 {
 	/* The same read as the state above, on the same wrapper-aware parser: a document the state calls Usable
 	 * carries at least one entry, so the count is the array's size and never a re-judgement of validity.
 	 * Not a ladder answers 0, which is the wire's answer - create_video_encoders refuses it too. */
-	const std::optional<nlohmann::ordered_json> doc =
-		ladderDocumentOf(configString(id, "MultitrackVideoConfigOverride", ""));
-	if (!doc)
-		return 0;
-
-	const auto it = doc->find("encoder_configurations");
-	if (it == doc->end() || !it->is_array())
-		return 0;
-
-	return it->size();
+	const char *raw = configString(id, "MultitrackVideoConfigOverride", "");
+	return ladderDocumentRenditionCountOf(raw ? raw : "");
 }
 
 size_t StreamingDestinations::ladderFileRenditionCount(std::string_view id) const

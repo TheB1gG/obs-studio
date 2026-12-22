@@ -691,13 +691,17 @@ OBSBasicSettings::EncoderDefReasons OBSBasicSettings::EncoderDefReasonsFor(const
 	EncoderDefReasons r;
 	r.is_video = (def.kind == "video");
 
-	/* A ladder mirror names its owner in its origin ("provider:<card id>") and the provider's own row label
-	 * in providerRow. It is owned by that card's ladder, is named by no slot, and is never the cleanup's to
-	 * take: the rows follow the document, and a card that is streaming on a ladder has no def to spare. */
-	static constexpr std::string_view provider_prefix = "provider:";
-	if (def.origin.compare(0, provider_prefix.size(), provider_prefix.data()) == 0) {
-		r.ladder_owned = true;
-		r.ladder_owner = destinationName(destinationEdits, def.origin.substr(provider_prefix.size()));
+	/* A ladder mirror is owned by the card that CLAIMS it, and a claim is read from the rendition lists,
+	 * not from the origin tag - DestinationClaimingRendition carries the two measurements that settled it.
+	 * The tag still answers "which fetch made this definition", and the provider's own row label still
+	 * comes from providerRow; what the tag cannot answer is "does any card still upload it", and
+	 * `deletable` below is the one cleanup predicate. Ownership read off the tag alone therefore made an
+	 * orphaned mirror - a card whose endpoint moved away, its claim cleared and its defs left in the pool
+	 * (AGENTS 9.16) - undeletable litter the pane described as five rows of a live ladder. */
+	const std::string ladder_claimer = DestinationClaimingRendition(def.id);
+	r.ladder_owned = !ladder_claimer.empty();
+	if (r.ladder_owned) {
+		r.ladder_owner = destinationName(destinationEdits, ladder_claimer);
 		r.ladder_row = QString::fromStdString(def.providerRow);
 	}
 
@@ -837,12 +841,20 @@ QStringList OBSBasicSettings::EncoderDefAttributionLines(const EncoderDefReasons
 	   encode" and "your settings encode on these cards" are one answer read together, and a def that
 	   became an override must stop reading as refused. The mode's words carry the cost, because the
 	   cost is the user's choice and the number of encode sessions is what it buys (AGENTS 9.16). */
-	if (reasons.ladder_override)
+	if (reasons.ladder_override) {
 		lines << QTStr("Basic.Settings.Output.EncoderDefs.Attr.Override")
 				 .arg(QTStr(reasons.ladder_override_dedicated
 						    ? "Basic.Settings.Output.EncoderDefs.Attr.Override.Dedicated"
 						    : "Basic.Settings.Output.EncoderDefs.Attr.Override.Shared"))
 				 .arg(reasons.override_cards.join(QStringLiteral(", ")));
+		/* The mode is a choice with a price: a dedicated row owns an encoder session, while a
+		 * shared row only supplies its settings where this card is the first consumer. Putting
+		 * that on its own sentence keeps the first line identifying and hides the cost behind the
+		 * named disclosure, as AGENTS 9.18 budgets this block (and as the fan-out log states it). */
+		lines << QTStr(reasons.ladder_override_dedicated
+				       ? "Basic.Settings.Output.EncoderDefs.Attr.OverrideMode.Dedicated"
+				       : "Basic.Settings.Output.EncoderDefs.Attr.OverrideMode.Shared");
+	}
 
 	lines << reasons.slot_cards;
 
@@ -1130,6 +1142,71 @@ void EncoderShapeScaleEntries(QComboBox *combo, const QString &stored)
 	 * way back to "names none" is the definition's codec, whose pick already clears the stored shape. */
 	const int at = combo->findData(stored.isEmpty() ? ScaleFallbackName() : stored);
 	combo->setCurrentIndex(at >= 0 ? at : 0);
+}
+
+bool EncoderShapeNeedsNoDownscale(int canvasW, int canvasH, const EncoderShapeRequest &shape)
+{
+	/* No size named is the request "keep the canvas", and filtering the canvas onto the canvas is not a
+	 * downscale: the filter has nothing to act on, exactly as when the two numbers agree. */
+	if (!shape.namesSize())
+		return true;
+	if (canvasW <= 0 || canvasH <= 0)
+		return false; /* no canvas to compare against proves nothing */
+	return shape.width == static_cast<uint32_t>(canvasW) && shape.height == static_cast<uint32_t>(canvasH);
+}
+
+bool ShapeSizeTextsMatchNoDownscale(const QString &baseText, const QString &outText)
+{
+	const auto parse = [](const QString &text) {
+		const auto parts = text.toLower().split(QStringLiteral("x"));
+		if (parts.size() != 2)
+			return qMakePair(0u, 0u);
+		bool okW = false;
+		bool okH = false;
+		const uint32_t w = parts.at(0).trimmed().toUInt(&okW);
+		const uint32_t h = parts.at(1).trimmed().toUInt(&okH);
+		if (!okW || !okH)
+			return qMakePair(0u, 0u);
+		return qMakePair(w, h);
+	};
+
+	const auto base = parse(baseText);
+	const auto out = parse(outText);
+	if (base.first == 0 || base.second == 0 || out.first == 0 || out.second == 0)
+		return false;
+	return base.first == out.first && base.second == out.second;
+}
+
+void EncoderShapeApplyScaleAvailability(QComboBox *scale, int canvasW, int canvasH, const EncoderShapeRequest &shape,
+					const QString &stored)
+{
+	if (!scale)
+		return;
+
+	/* The box's own current answer is what the unavailable item has to hide, so that a later
+	 * EncoderShapeRead returns exactly what it returned before the state was applied - never the fallback
+	 * the display uses for a definition that names no scaler. */
+	const QString keep = scale->currentData().toString().isEmpty() ? stored : scale->currentData().toString();
+
+	if (!EncoderShapeNeedsNoDownscale(canvasW, canvasH, shape)) {
+		/* Rebuild only on the way back. The list is the shared builder's, and re-running it while the
+		 * box is already the normal list would move the selection under a finger that is opening it. */
+		if (scale->isEnabled() && scale->count() > 1)
+			return;
+		const QSignalBlocker blocker(scale);
+		scale->setEnabled(true);
+		scale->clear();
+		EncoderShapeScaleEntries(scale, keep);
+		return;
+	}
+
+	if (scale->count() == 1 && !scale->isEnabled() && scale->currentData().toString() == keep)
+		return; /* the state it is already in: construction and restatement must be idempotent */
+
+	const QSignalBlocker blocker(scale);
+	scale->clear();
+	scale->addItem(QTStr("Basic.Settings.Video.DownscaleFilter.Unavailable"), keep);
+	scale->setEnabled(false);
 }
 
 /* The size list, in the shape the advanced output's Rescale Output combo has: the session's canvas first, then
@@ -1611,21 +1688,32 @@ EncoderShapeLiveRow EncoderShapeBuildLiveRow(const QString &prefix, const Encode
 {
 	EncoderShapeLiveRow row;
 
-	row.scale = new QComboBox;
+	/* Every widget this builder makes is made **with `parent` as its parent**, which is what the comment above
+	 * promises ("`parent` owns the widgets") and what this row's own writer requires. `applyState()` runs during
+	 * the build - construction is not a transition, AGENTS 9.19 - and calls `row.box->setVisible(true)` for an
+	 * armed override; and showing a child of a **parentless** widget shows that widget's *window*. A parentless
+	 * `row.box` therefore became a real top-level window, and stayed one until the caller placed it in a layout
+	 * and reparented it: measured from outside the process on 2026-12-23, a 496x60 window of the generic Qt
+	 * window class, with no caption and no title of its own, which is what the desktop paints as a black box
+	 * named after the executable ("a small window that pops up for a split second ... completely black", the
+	 * user's report). Parented, the very same `setVisible` only sets a flag on a child of a dialog that is still
+	 * hidden, and no window is ever created. The probe's top-level witness (`pregate-ui toplevel:`) is what saw
+	 * it, and t105 is what keeps it dead. */
+	row.scale = new QComboBox(parent);
 	row.scale->setObjectName(prefix + QStringLiteral("LiveScale"));
 	EncoderShapeScaleEntries(row.scale, QString::fromStdString(storedLive.scaleType));
 
-	row.res = new QComboBox;
+	row.res = new QComboBox(parent);
 	row.res->setObjectName(prefix + QStringLiteral("LiveRes"));
 	EncoderShapeResolutionEntries(row.res, canvasW, canvasH, storedLive);
 
-	row.fps = new QComboBox;
+	row.fps = new QComboBox(parent);
 	row.fps->setObjectName(prefix + QStringLiteral("LiveFps"));
 	EncoderShapeFrameRateEntries(row.fps, sessionFpsNum, sessionFpsDen, storedLive);
 
 	EncoderShapeBoxWidths(row.scale, row.res, row.fps, scaleWidth, resWidth, fpsWidth);
 
-	row.box = new QWidget;
+	row.box = new QWidget(parent);
 	row.box->setObjectName(prefix + QStringLiteral("LiveBox"));
 	auto *live_h = new QHBoxLayout(row.box);
 	live_h->setContentsMargins(0, 0, 0, 0);
@@ -1637,7 +1725,7 @@ EncoderShapeLiveRow EncoderShapeBuildLiveRow(const QString &prefix, const Encode
 	row.res->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 	row.fps->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 
-	row.tick = new QCheckBox(QTStr("Basic.Settings.Stream.Destinations.Encoder.Tracks.Shape.LiveOverride"));
+	row.tick = new QCheckBox(QTStr("Basic.Settings.Stream.Destinations.Encoder.Tracks.Shape.LiveOverride"), parent);
 	row.tick->setObjectName(prefix + QStringLiteral("LiveTick"));
 	row.tick->setToolTip(QTStr("Basic.Settings.Stream.Destinations.Encoder.Tracks.Shape.LiveOverrideInfo"));
 	row.tick->setChecked(storedArmed);
@@ -1648,9 +1736,17 @@ EncoderShapeLiveRow EncoderShapeBuildLiveRow(const QString &prefix, const Encode
 
 	/* One writer for the state's two visible halves, and the limit tooltips ride with it: an above-canvas
 	 * claim is spoken by the box that makes it (AGENTS 9.14), and only while the row can be read. */
-	auto applyState = [row, readLive, canvasW, canvasH, sessionFpsNum, sessionFpsDen]() {
+	auto applyState = [row, readLive, canvasW, canvasH, sessionFpsNum, sessionFpsDen, storedLive]() {
 		const bool on = row.tick->isChecked();
 		row.box->setVisible(on);
+		/* The filter box of this row speaks the Video page's sentence when its size scales nothing: the
+		 * override that restates the canvas filters no pixel, and a box offering seven filters above it
+		 * promises a step the encoder never runs (AGENTS 9.14). It is written by this row's own writer,
+		 * the one that already hides the boxes, so the build pass carries the state and not only the
+		 * next edit - construction is not a transition (9.19) - and the two doors of one definition
+		 * (this row and the definitions pane) cannot disagree, because both call the same function. */
+		EncoderShapeApplyScaleAvailability(row.scale, canvasW, canvasH, readLive(),
+						   QString::fromStdString(storedLive.scaleType));
 		if (on)
 			EncoderShapeLimitTooltips(row.res, row.fps, readLive(), canvasW, canvasH, sessionFpsNum,
 						  sessionFpsDen);
@@ -1885,6 +1981,9 @@ void OBSBasicSettings::RebuildEncoderDefDetail(EncoderPoolPane &pane)
 	 * names it, or that nothing does - so the collapsed block answers the pane's question and the toggle is
 	 * the depth. The whole text stays reachable twice over: the toggle opens every sentence in place, and the
 	 * tooltip carries the full answer (with the two long route sentences) without a click. */
+	/* The disclosure is created on demand. A value edit such as the override mode can move the answer
+	 * from one sentence to two, and the block then has to grow in place instead of being frozen at the
+	 * moment this column was built (AGENTS 9.12). One writer owns the label, tooltip and button. */
 	const auto reasons = EncoderDefReasonsFor(*def);
 	const QStringList lines = EncoderDefAttributionLines(reasons);
 	auto *attribution = new QLabel(lines.first());
@@ -1900,6 +1999,7 @@ void OBSBasicSettings::RebuildEncoderDefDetail(EncoderPoolPane &pane)
 	attribution->setToolTip(whole.join(QStringLiteral("\n")));
 	attribution->setAccessibleDescription(whole.join(QStringLiteral("  ")));
 	pane.detailLayout->addWidget(attribution);
+	QPointer<QToolButton> initialMore;
 	if (lines.size() > 1) {
 		/* The disclosure, as a flat text button: a fourth icon-style action in the column would read as
 		 * an action on the definition, and Apply / Make a copy / Delete are those. Swapping the label's
@@ -1924,8 +2024,70 @@ void OBSBasicSettings::RebuildEncoderDefDetail(EncoderPoolPane &pane)
 							 : "Basic.Settings.Output.EncoderDefs.Attr.More")
 						      .arg(sentences));
 			});
+		initialMore = more;
 		pane.detailLayout->addWidget(more);
 	}
+	/* The initial build above writes the state this pane was created for. The override row below can
+	 * move the answer from one sentence to two without rebuilding the column, so the same writer has
+	 * to be callable after the staging has updated the pool (AGENTS 9.12). */
+	QPointer<QLabel> attributionGuard = attribution;
+	QPointer<QVBoxLayout> detailLayoutGuard = pane.detailLayout;
+	auto moreHolder = std::make_shared<QPointer<QToolButton>>(initialMore);
+	auto restateAttribution = std::make_shared<std::function<void()>>();
+	const std::string attributionDefId = def->id;
+	*restateAttribution = [this, paneIdx, attributionDefId, attributionGuard, detailLayoutGuard, moreHolder]() {
+		const EncoderDef *current = destinationEdits.encoderPool().find(attributionDefId);
+		if (!current || !attributionGuard || !detailLayoutGuard)
+			return;
+
+		const auto live_reasons = EncoderDefReasonsFor(*current);
+		const QStringList live_lines = EncoderDefAttributionLines(live_reasons);
+		if (live_lines.isEmpty())
+			return;
+
+		QStringList live_whole = live_lines;
+		if (live_reasons.ladder_owned && live_reasons.slot_count == 0 && !live_reasons.ladder_override) {
+			live_whole << QTStr("Basic.Settings.Output.EncoderDefs.Attr.MirrorEncodes.More");
+			live_whole << QTStr("Basic.Settings.Output.EncoderDefs.Attr.MirrorRoute.More");
+		}
+		if (live_reasons.is_video && (live_reasons.ladder_owned || live_reasons.slot_count > 0))
+			live_whole << QTStr("Basic.Settings.Output.EncoderDefs.Attr.SharedRendition.More");
+
+		attributionGuard->setToolTip(live_whole.join(QStringLiteral("\n")));
+		attributionGuard->setAccessibleDescription(live_whole.join(QStringLiteral("  ")));
+
+		QToolButton *live_more = moreHolder->data();
+		const bool open = live_more && live_more->isChecked();
+		attributionGuard->setText(open ? live_lines.join(QStringLiteral("\n")) : live_lines.first());
+
+		if (live_lines.size() > 1) {
+			if (!live_more) {
+				live_more = new QToolButton;
+				live_more->setObjectName("encoderDefAttributionMore");
+				live_more->setCheckable(true);
+				live_more->setAutoRaise(true);
+				live_more->setToolButtonStyle(Qt::ToolButtonTextOnly);
+				const int insertion = detailLayoutGuard->indexOf(attributionGuard.data());
+				detailLayoutGuard->insertWidget(
+					insertion < 0 ? detailLayoutGuard->count() : insertion + 1, live_more);
+				*moreHolder = live_more;
+				connect(live_more, &QToolButton::toggled, this, [this, paneIdx](bool) {
+					if (paneIdx >= 0 && size_t(paneIdx) < encoderPoolPanes_.size() &&
+					    encoderPoolPanes_[size_t(paneIdx)].restateForm)
+						encoderPoolPanes_[size_t(paneIdx)].restateForm();
+				});
+			}
+			live_more->setVisible(true);
+			live_more->setText(QTStr(open ? "Basic.Settings.Output.EncoderDefs.Attr.Less"
+						      : "Basic.Settings.Output.EncoderDefs.Attr.More")
+						   .arg(live_lines.size()));
+			live_more->setToolTip(attributionGuard->toolTip());
+		} else if (live_more) {
+			live_more->setChecked(false);
+			live_more->setVisible(false);
+		}
+	};
+	(*restateAttribution)();
 
 	/* The definition's own shape, above the plugin's fields: **which encoder** produces it, at **what
 	 * size**, at **what rate**. The user's call of 2026-11-24: "I need Encoder over the Rate Control config
@@ -2116,11 +2278,18 @@ void OBSBasicSettings::RebuildEncoderDefDetail(EncoderPoolPane &pane)
 	 * the size as named" - so the page and the run's log describe one fact the same way. The pane's two
 	 * sentences of its own (which cards name this definition, and that the recorder names it) ride on the
 	 * last arguments, beside the encode the consumer produces. */
-	auto restateShape = [this, typeCombo, resCombo, fpsCombo, shapeNote, readShape, noteCodec, videoDef,
-			     ladder_mirror, liveRow, storedLive, noteSettings, cardCount = reasons.card_count,
-			     recorderUsed = (reasons.recorder_slots > 0), canvasW, canvasH, sessionFpsNum,
-			     sessionFpsDen]() {
+	auto restateShape = [this, typeCombo, scaleCombo, resCombo, fpsCombo, shapeNote, readShape, storedShape,
+			     noteCodec, videoDef, ladder_mirror, liveRow, storedLive, noteSettings,
+			     cardCount = reasons.card_count, recorderUsed = (reasons.recorder_slots > 0), canvasW,
+			     canvasH, sessionFpsNum, sessionFpsDen]() {
 		const EncoderShapeRequest shape = readShape();
+		/* The row's own picture decides its filter box, not the override's: when the tick below is
+		 * armed the encoder scales to the override and that row's box answers for it (its own writer
+		 * sits in EncoderShapeBuildLiveRow), while these three boxes stay the ladder row's match
+		 * guard - so each box states the size the encoder is actually made at on its own side of the
+		 * fold (AGENTS 9.13, 9.14). */
+		EncoderShapeApplyScaleAvailability(scaleCombo, canvasW, canvasH, shape,
+						   QString::fromStdString(storedShape.scaleType));
 		const QString wantedCodec = typeCombo->currentData().toString();
 		/* The picture this column describes is the plain request with an armed override folded in,
 		 * field by field - the same fold the ladder applies to the rendition before it keys it
@@ -2733,9 +2902,11 @@ void OBSBasicSettings::RebuildEncoderDefDetail(EncoderPoolPane &pane)
 	 * column: between two rebuilds this closure outlives the widgets it paints into, and the guard is the
 	 * difference between repainting a sentence and writing through a deleted pointer. */
 	QPointer<QLabel> noteGuard = shapeNote;
-	pane.restateForm = [restateShape, noteGuard]() {
+	pane.restateForm = [restateShape, noteGuard, restateAttribution]() {
 		if (noteGuard)
 			restateShape();
+		if (restateAttribution)
+			(*restateAttribution)();
 	};
 	/* Fresh widgets, read from the definition: this pane holds nothing the profile lacks. */
 	pane.formEdited = false;

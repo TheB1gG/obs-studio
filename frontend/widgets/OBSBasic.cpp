@@ -765,7 +765,7 @@ bool OBSBasic::InitBasicConfigDefaults()
 	 * scaled output at 1280x720?"). The two rules this replaces were both inherited behaviour: a NEW user
 	 * on a panel above 1080p had the base pulled down to 1920x1080 (General/Pre19Defaults was the flag that
 	 * kept an old profile on its monitor size), and the output walked a fixed scale ladder until its pixel
-	 * count fitted under 1280x720 - which is why a 1920x1080 base answered 1280x720: 1.5 was the first rung
+	 * count fitted under 1280x720 - which is why a 1920x1080 base answered 1280x720: 1.5 was the first ratio
 	 * that fitted. Neither is a setting anyone made, which is the problem with both: AGENTS 9.14 makes an
 	 * edited number a promise, and a default that pre-scales to 720p breaks that promise before the person
 	 * has asked for anything. Scaling stays available exactly where a person states it - the Video page, an
@@ -1406,7 +1406,13 @@ void OBSBasic::SchedulePregateActions(const QString &spec)
 				/* Open the settings dialog through the menu action, the way a user does: that is
 				 * the path which populates every page, and the UI probe (AGENTS.md section 8)
 				 * rides on it. The dialog is modal, so the quit action of the same run has to be
-				 * scheduled after the dialog is closed - probe scripts end with close. */
+				 * scheduled after the dialog is closed - probe scripts end with close.
+				 *
+				 * The top-level witness goes in **before** the call: the window it exists to catch
+				 * is created and destroyed inside the dialog's constructor, where no probe step can
+				 * reach (the function refuses when OBS_PREGATE_UIPROBE is unset, so a run that only
+				 * asks for actions pays nothing). */
+				OBSBasicSettings::ArmUiProbeTopLevelWatch();
 				on_action_Settings_triggered();
 			} else if (verb == "mainprobe") {
 				/* Arm the UI probe on THIS window and open no settings dialog. The six
