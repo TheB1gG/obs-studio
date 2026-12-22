@@ -1056,6 +1056,16 @@ Rules for working on that dialog:
    box is typing into, and `t44-quiet-desktop` samples `GetForegroundWindow` across a run that opens the dialog
    to keep that true. Never "fix" a step by adding `raise()` / `activateWindow()` - assert widget state (§9.2),
    not focus. The rule and its reasoning live in §9.10.
+11. **A double-quoted string that interpolates a variable immediately followed by a colon is a scope
+   reference, not text.** `"$try: pg-wait"` does not print `1: pg-wait` - PowerShell parses `$try:` as scope
+   syntax and dies with *"Variable reference is not valid: ':' was not followed by a valid variable name
+   character"*. It is a **parse** error, so it does not degrade one message, it takes the whole script down -
+   and a case file that cannot parse costs a suite run that reports only `ParserError ... 0 s` and blames a
+   line far away (§3 step 2). Write `"${Label}: "` / `"${try}: "`. Measured three times inside one session
+   (2026-12-21/22): in `pg_ladder_asks`' label, in a scratch launcher's status line, and in a case message -
+   two of the three written *after* the first was fixed, which is the signature of a rule worth stating here
+   rather than a typo to forget. The cure for the cost, not only the typo: parse-check the script before
+   anything runs it (the local file names the command), which makes the price a second instead of a cycle.
 
 
 ## 9. Design invariants: write the invariant, not the episode
