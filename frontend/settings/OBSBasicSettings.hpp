@@ -1077,6 +1077,14 @@ private:
 	 * dead one answered in 275 ms), a claim that moves earns its own retry, and an answer resets the pair so a
 	 * later failure is retried again. The press needs none of this: a person pressing Fetch is the retry. */
 	std::map<std::string, size_t> destinationLadderRetriedAsk;
+	/* Why this card's automatic ask is refused by one of RunAutoLadderFetch's guards, in the words the log
+	 * prints. A card that never dials its provider is a card whose reason has to be readable: every guard
+	 * returned false in silence, which is what left "I enable the golive api and still see the old settings"
+	 * with nothing in the log to read (AGENTS 9.14: a request that cannot be honoured is spoken). Kept per
+	 * card and printed only when the reason CHANGES - the arm path runs per keystroke, and a line per arm
+	 * would be the flood AGENTS 9.16 refuses. Cleared when a request goes out, so a refusal that comes back
+	 * after an ask is reported again rather than being swallowed as a repeat. */
+	std::map<std::string, QString> destinationLadderAskRefusals;
 	/* What the process-wide answer cache did for this card's last automatic ask - `miss` (nothing stored
 	 * for this claim: the first ask of it in this run), `hit` (served from cache, no request left the
 	 * app), `expired` (an answer was stored and had passed the 48 h window), and `forced` (a press,
@@ -1099,6 +1107,9 @@ private:
 	 * next identical ask; the count and the floor clock do **not**, because nothing left the app and a
 	 * following real change must not wait behind a request that never happened. */
 	void NoteLadderAnswered(const std::string &id, size_t signature);
+	/* Name the guard that refused this card's automatic ask, once per change of the reason (see
+	 * destinationLadderAskRefusals). */
+	void NoteLadderAskRefusal(const std::string &id, const char *why);
 	/* The signature of the question the card would ask **now**, from the staged model - the same builder
 	 * the request uses, so the guard and the wire cannot disagree about what was asked. */
 	size_t LadderAskSignature(const std::string &id);

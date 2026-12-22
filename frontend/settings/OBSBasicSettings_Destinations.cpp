@@ -3709,6 +3709,9 @@ void OBSBasicSettings::NoteLadderAsk(const std::string &id, size_t signature)
 	destinationLadderAskAt[id] = ladderAskClock.elapsed();
 	destinationLadderAskCount[id]++;
 	destinationLadderAskHeld.erase(id);
+	/* The card is asking, so any earlier refusal is history: clear it so the same state returning after
+	 * this request is reported rather than deduplicated away (see NoteLadderAskRefusal). */
+	destinationLadderAskRefusals.erase(id);
 }
 
 void OBSBasicSettings::NoteLadderAnswered(const std::string &id, size_t signature)
@@ -3719,6 +3722,27 @@ void OBSBasicSettings::NoteLadderAnswered(const std::string &id, size_t signatur
 	 * memory must not make the following real change wait behind a request that never happened. */
 	destinationLadderAskSignatures[id] = signature;
 	destinationLadderAskHeld.erase(id);
+}
+
+/* Which guard refused this card, said out loud once per change of the reason.
+ *
+ * RunAutoLadderFetch refuses a request the card is not in a state to make, and every one of those guards
+ * returned false with no word - so a card that never dialled its provider was indistinguishable, from the
+ * log, from a card whose provider never answered, from a card whose address is empty, and from a card whose
+ * Go-Live tick is off. The user's report of 2026-12-19 ("I enable the golive api and still see the old
+ * settings") could only be read by attaching a debugger. AGENTS 9.14 makes the refusal a thing that is
+ * spoken, and AGENTS 9.1's one-read rule gives the sentence one home: this function, called by the guards.
+ *
+ * Deduplicated on the reason, not on the timestamp: the arm path runs per keystroke of a typed field, and a
+ * line per arm is the flood AGENTS 9.16 refuses. NoteLadderAsk clears the entry, so a refusal that returns
+ * after a real ask is reported again rather than being swallowed as a repeat. */
+void OBSBasicSettings::NoteLadderAskRefusal(const std::string &id, const char *why)
+{
+	const auto at = destinationLadderAskRefusals.find(id);
+	if (at != destinationLadderAskRefusals.end() && at->second == QString::fromUtf8(why))
+		return;
+	destinationLadderAskRefusals[id] = QString::fromUtf8(why);
+	blog(LOG_INFO, "streaming destination '%s': the ladder ask is refused - %s", id.c_str(), why);
 }
 
 /* The signature of the question the card would ask **now**, from the staged model: the endpoint it dials,
@@ -3801,16 +3825,21 @@ void OBSBasicSettings::RequestLadderFetchForDestination(const std::string &id, i
  * a press and an automatic ask cannot disagree about where the request goes (AGENTS 9.1). */
 bool OBSBasicSettings::RunAutoLadderFetch(const std::string &id, const char *reason)
 {
-	if (loading)
+	if (loading) {
+		NoteLadderAskRefusal(id, "the settings page is still loading");
 		return false;
+	}
 
 	const auto widgets = destinationLadderWidgets.find(id);
-	if (widgets == destinationLadderWidgets.end())
+	if (widgets == destinationLadderWidgets.end()) {
+		NoteLadderAskRefusal(id, "the card has no widgets - the page rebuilt underneath the ask");
 		return false;
+	}
 
 	/* A request is already on the wire: the answer to the newest claim is the one worth showing, so
 	 * queue the timer again instead of sending a second request beside the first. */
 	if (destinationLadderFetchInFlight.count(id)) {
+		NoteLadderAskRefusal(id, "a request is already on the wire; the newest claim is re-armed behind it");
 		RequestLadderFetchForDestination(id);
 		return false;
 	}
@@ -3818,25 +3847,37 @@ bool OBSBasicSettings::RunAutoLadderFetch(const std::string &id, const char *rea
 	/* A destination the card switched off uploads nothing, so its ladder costs a request for a stream
 	 * that will not happen; multitrackEnabled is the same read that arms the session. */
 	const StreamingDestination *dest = destinationEdits.find(id);
-	if (!dest || !dest->enabled)
+	if (!dest || !dest->enabled) {
+		NoteLadderAskRefusal(id, "the destination is switched off");
 		return false;
-	if (!destinationEdits.multitrackEnabled(id))
+	}
+	if (!destinationEdits.multitrackEnabled(id)) {
+		NoteLadderAskRefusal(id, "the Go-Live API is switched off for this destination");
 		return false;
+	}
 
 	const QString url = QString::fromStdString(destinationEdits.multitrackLadderAddress(id));
-	if (url.isEmpty())
+	if (url.isEmpty()) {
+		NoteLadderAskRefusal(id, "this destination carries no provider address to ask");
 		return false;
+	}
 
 	/* The key travels in the request body (AGENTS 9.3), and a provider refuses a request that carries
 	 * none. A card whose key line is empty is a card the user has not finished: the refusal it would
 	 * get lands on the card as though they had asked for it. */
 	OBSService service = destinationEdits.createService(id);
-	if (!service)
+	if (!service) {
+		NoteLadderAskRefusal(
+			id, "the destination has no endpoint: no service of its own, and it follows no default");
 		return false;
+	}
 	{
 		OBSDataAutoRelease settings = obs_service_get_settings(service.Get());
-		if (QString::fromUtf8(obs_data_get_string(settings, "key")).isEmpty())
+		if (QString::fromUtf8(obs_data_get_string(settings, "key")).isEmpty()) {
+			NoteLadderAskRefusal(
+				id, "the stream key is empty, and a provider refuses a request that carries none");
 			return false;
+		}
 	}
 
 	/* Two belts between the guards and the wire, for the provider's own budget. A ladder request leaves
@@ -7762,6 +7803,7 @@ void OBSBasicSettings::PruneDestinationDialogState(const std::string &id)
 	erase_from(destinationLadderAskCount);
 	erase_from(destinationLadderAskHeld);
 	erase_from(destinationLadderAskReasons);
+	erase_from(destinationLadderAskRefusals);
 	erase_from(destinationLadderRetriedAsk);
 	erase_from(destinationLadderFailures);
 	erase_from(destinationLadderCacheStates);
