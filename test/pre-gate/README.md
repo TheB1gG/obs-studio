@@ -46,10 +46,21 @@ The load preflight is the half that keeps the measurement honest: a foreign enco
 family, its CPU counts as load, and it is named -
 
 ```
-preflight: a broadcast is live on this box - processes with the suite's image names that it did not start:
+preflight: a broadcast is live on this box - a process with the suite's image names that it did not start:
   - obs64.exe pid 5716 (C:\Program Files\obs-studio\bin\64bit\obs64.exe)
   they stay running: the suite kills only its own. Their CPU counts as load below.
-preflight: machine usable (CPU 8% of 16 cores, ... coexisting with a live broadcast: obs64.exe pid 5716)
+preflight: machine usable (CPU 8% of N cores, ... coexisting with a live broadcast: obs64.exe pid 5716)
+```
+
+Only `obs64.exe` and `mediamtx.exe` can carry a stream, so only those two are called a broadcast. The
+`msedgewebview2.exe` hosts of Edge, Teams and the IDE share the suite's image names and are foreign on the same
+terms - left running, their CPU counted as load - but they are named for what they are, because a run refused
+while the IDE is open is not a run refused by a broadcast:
+
+```
+preflight: desktop apps share the suite's image names (the WebView2 hosts of Edge, Teams, the IDE) - they carry no stream:
+  - msedgewebview2.exe pid 30204 (C:\Program Files (x86)\Microsoft\EdgeWebView\Application\159.0.4402.72\msedgewebview2.exe)
+preflight: machine usable (CPU 8% of N cores, ... next to 6 desktop WebView2 host(s) that share the image names)
 ```
 
 A software-encoded broadcast can therefore push the run over the 25% line and get the run refused, which is

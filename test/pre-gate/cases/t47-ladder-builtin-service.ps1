@@ -274,8 +274,8 @@ pg_check ($mtvC -match "own='http://127\.0\.0\.1:$port/ladder") 'and it resolves
 $raw = ''
 if (Test-Path $seen) { $raw = ([System.IO.File]::ReadAllText($seen)).Trim() }
 $posts = @($raw -split "`n" | Where-Object { $_.Trim() -ne '' })
-pg_check ($posts.Count -eq 1) `
-	"the provider was asked exactly once, by the card that has an address ($($posts.Count) request(s))"
+pg_ladder_asks -LogText $text -Id 'c' -ProviderRaw $raw -Presses 1 -Auto 1 -Retries 0 `
+	-Label "card c's own provider"
 if ($posts.Count -ge 1) {
 	$body = $posts[0] | ConvertFrom-Json
 	pg_check ($body.authentication -eq $keyCustom) 'the stream key is in the request body (PostData::authentication)'

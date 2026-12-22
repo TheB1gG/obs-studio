@@ -172,10 +172,17 @@ $crashesBefore = pg_crash_names
 $logsBefore = pg_log_names
 $env:OBS_PREGATE_UIPROBE = $shots
 $env:OBS_PREGATE_UISTEPS = $steps
-$proc = pg_start_obs -Profile $profile -Collection $profile -Actions 'settings@3,quit@60'
+# The quit has to wait for the probe's own chain to end, or it lands inside the Settings dialog and dies
+# there: measured 2026-12-22, this case's 34 steps ran from t+3.2 s to `pregate-ui done` at t+63.2 s, while the
+# quit fired at t+60 - OBSBasic::closeEvent refuses a close while a modal dialog runs (§9.10), and a refused
+# close is correctly NOT remembered (remembering it would quit the app under a user who just closed their
+# dialog). The log ended at `done` with no shutdown line at all, and the runner killed a process that was only
+# waiting for a close that would never come. t42 documents the same shape with the same cure: give the chain
+# room, then ask. The wait budget covers the new deadline plus the real shutdown.
+$proc = pg_start_obs -Profile $profile -Collection $profile -Actions 'settings@3,quit@85'
 Remove-Item Env:OBS_PREGATE_UIPROBE, Env:OBS_PREGATE_UISTEPS -ErrorAction SilentlyContinue
 
-$exited = pg_wait_self_exit $proc 115
+$exited = pg_wait_self_exit $proc 170
 $exitCode = -1
 if ($exited) { try { $exitCode = $proc.ExitCode } catch { $exitCode = -1 } }
 else { try { $proc.Kill(); $null } catch {}; Start-Sleep -Seconds 2 }
@@ -201,12 +208,15 @@ $misses = @([regex]::Matches($text, '(?m)^.*pregate-ui MISS: .*$'))
 foreach ($m in $misses) { pg_say "  note  probe MISS: $($m.Value.Trim())" }
 pg_check ($misses.Count -eq 0) "every probe step found its widget ($($misses.Count) MISS)"
 
-# The request: exactly one, carrying this destination's claim.
+# The requests, split by the channel that sent them (pg_ladder_asks): the page asked this card's provider on
+# its own once for a claim that never moved, and this case then pressed Fetch once - a press runs neither the
+# same-question skip nor the floor (AGENTS 9.14), so the provider correctly sees two, and each is accounted
+# for rather than lumped into one number that could not tell a flood from a press.
 $raw = ''
 if (Test-Path $seen) { $raw = ([System.IO.File]::ReadAllText($seen)).Trim() }
-$posts = @($raw -split "`n" | Where-Object { $_.Trim() -ne '' }).Count
-pg_check ($posts -eq 1) "the provider was asked exactly once ($posts request(s) arrived)"
-if ($posts -ge 1) {
+pg_ladder_asks -LogText $text -Id 'a' -ProviderRaw $raw -Presses 1 -Auto 1 -Retries 0 -Label 'card a'
+if ($raw -ne '') {
+
 	$body = ($raw -split "`n")[0] | ConvertFrom-Json
 	pg_check ($body.service -eq 'IVS') "the request names the provider's service ($($body.service))"
 	pg_check ($body.schema_version -eq '2025-01-25') "and the schema version ($($body.schema_version))"

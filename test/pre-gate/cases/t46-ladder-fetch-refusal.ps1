@@ -165,14 +165,34 @@ foreach ($m in $misses) { pg_say "  note  probe MISS: $($m.Value.Trim())" }
 pg_check ($misses.Count -eq 0) "every probe step found its widget ($($misses.Count) MISS)"
 
 
-# Each provider was asked once, by the card that owns it, with the key of that destination.
+# Each provider was dialled by the one card that owns it, with that destination's key - and the requests are
+# split by who sent them (pg_ladder_asks). None of these three providers ever answers successfully.
+#
+# WHAT THE CHANNELS ACTUALLY ARE HERE, read off the session log of 2026-12-22 (card a, whose provider refuses):
+#
+#   20.724 the card asked its provider on its own - the page opened
+#   20.767 the provider did not answer, the card having asked on its own - the provider refused: ...
+#   22.265 the ladder ask is held - the last one went out 1539 ms ago, the floor is 5000 ms   <- the retry, waiting
+#   25.735 the card asked its provider on its own - the claim changed                          <- this case's own key commit
+#   25.770 the provider did not answer ...
+#   31.113 the provider did not answer - ...                                                    <- the press (no "asked on its own")
+#
+# So two automatic asks (the page, then the claim this script itself moves) and NO retry line, because the
+# held retry was superseded: its signature was the claim the user had just replaced, and redialing a superseded
+# claim is a wasted request when a fresher ask of the new one is going out at that same moment (the retry's
+# floor and the commit land together - 22.265 + the 5000 ms floor is exactly 25.7). Nothing was lost, and the
+# ledger check below is the flood guard that would see a real one: 3 arrived = 2 asked + 1 pressed.
+#
+# The retry belt therefore needs a card whose claim does NOT move after the page opens - a key committed in the
+# fixture rather than typed - to be observable at all; no case here pins it yet, and that gap is on the record
+# in scratch/plan/CI-PENDING.md rather than papered over by an expectation this case cannot produce.
 for ($i = 0; $i -lt 3; $i++) {
 	$id = $ids[$i]
 	$raw = ''
 	if (Test-Path $seenFiles[$id]) { $raw = ([System.IO.File]::ReadAllText($seenFiles[$id])).Trim() }
-	$posts = @($raw -split "`n" | Where-Object { $_.Trim() -ne '' }).Count
-	pg_check ($posts -eq 1) "the $($modes[$i]) provider was asked exactly once by card $id ($posts request(s))"
-	if ($posts -ge 1) {
+	pg_ladder_asks -LogText $text -Id $id -ProviderRaw $raw -Presses 1 -Auto 2 -Retries 0 `
+		-Label "the $($modes[$i]) provider, card $id"
+	if ($raw -ne '') {
 		$body = ($raw -split "`n")[0] | ConvertFrom-Json
 		pg_check ($body.authentication -eq $keys[$id]) `
 			"card $id asked with its own key (createService per destination, not the profile's)"

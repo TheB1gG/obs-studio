@@ -181,6 +181,47 @@ function pg_proc_who($p) {
 	return 'path unreadable - foreign by default'
 }
 
+# --- the box's own load ------------------------------------------------------
+#
+# ONE mechanism for "how busy is this machine". Two of them is how a run gets launched on a box that one
+# script called idle and the other called starved - the preflight would refuse a run the launcher had
+# promised was safe, or accept one the launcher had waited for (AGENTS.md 9.14: keep one mechanism per
+# computation when two paths can produce the same object). run.ps1's preflight calls this to decide whether
+# to run; scratch/tmp/wait-idle.ps1 calls it to decide WHEN to run.
+#
+# Win32_Processor.LoadPercentage reads 0 on this box even under 12 spinners (measured 2026-11-11), so the
+# utilization is sampled directly: the sum of the per-process CPU-time deltas over one wall-clock second,
+# divided by the core count. It costs two Get-Process passes and it names the processes that moved.
+function pg_cpu_util {
+	param([int[]]$ExcludePids = @())
+	$cores = [Environment]::ProcessorCount
+	$before = @{}
+	foreach ($pr in Get-Process) { try { $before[$pr.Id] = $pr.CPU } catch { } }
+	Start-Sleep -Milliseconds 1000
+	$used = 0.0
+	$suite = 0.0
+	$movers = @()
+	foreach ($pr in Get-Process) {
+		if (-not $before.ContainsKey($pr.Id)) { continue }
+		try { $delta = $pr.CPU - $before[$pr.Id] } catch { continue }
+		if ($delta -le 0) { continue }
+		# The suite's own process family is not external load: a repeat loop (scratch/tmp/pg-repeat.ps1) ran
+		# cases back to back and the preflight refused runs 2-12 in 4 s each, because the previous case's OBS
+		# x264 threads and its lingering browser children were still burning cores. Scoped by pid, so a
+		# foreign instance of the same image is not excused by this line.
+		if ($ExcludePids -contains [int]$pr.Id) { $suite += $delta; continue }
+		$used += $delta
+		if ($delta -gt 0.25) { $movers += [pscustomobject]@{ Name = $pr.ProcessName; Sec = $delta } }
+	}
+	[pscustomobject]@{
+		Util   = [math]::Round(100 * $used / $cores)
+		Used   = $used
+		Suite  = $suite
+		Cores  = $cores
+		Movers = @($movers)
+	}
+}
+
 function pg_stop_owned($procs) {
 	foreach ($p in @($procs)) {
 		# The snapshot is a CimInstance, it carries no Kill() - stop it by pid.
@@ -1283,3 +1324,85 @@ function pg_bitrate_case {
 	foreach ($line in (pg_ingest_reject_lines $ingest)) { pg_say "  note  ingest refused: $line" }
 	pg_ingest_stop $ingest
 }
+
+<#
+    Splits the requests one provider recorded into the two channels that send them, and gates each.
+
+    WHY THIS EXISTS. A destination card dials its provider from two places, and the rules governing the two
+    are not the same:
+
+      - the page asks **on its own** - OBSBasicSettings::RunAutoLadderFetch, when the claim moves or the page
+        opens. That path carries the cadence belts of AGENTS 9.14: the same-question skip, the
+        kLadderAskFloorMs floor, and exactly ONE retry of a round trip that got no answer at all
+        (destinationLadderRetriedAsk - "once per claim per card", a press is never retried because the person
+        pressing Fetch IS the retry).
+      - a person asks by pressing **Fetch** - OBSBasicSettings::FetchDestinationLadder, which runs NEITHER
+        belt, because a person is allowed to ask again.
+
+    A case that counts the provider's own request file alone is therefore measuring the SUM of two quantities
+    with different contracts, and it goes red on correct behaviour the moment it presses the button it came to
+    test: t45, t46 and t47 each click destMtvFetch_<id> and each asserted "asked exactly once", a number the
+    app cannot honour without breaking the press contract (the automatic ask had already dialled).
+
+    The channels are separable from the session log, because only the automatic path speaks it:
+
+        streaming destination '<id>': the card asked its provider on its own - <reason>
+        streaming destination '<id>': the ladder ask is held - ...
+        streaming destination '<id>': the ladder was answered from cache - ...
+
+    (the retry is the first line with reason "the provider did not answer the first request"; a cached answer
+    prints the third and sends NO request, which is why the arithmetic below excludes it - AGENTS 9.14: a
+    request that is not honoured is spoken, so the log is a complete ledger of what left the app).
+
+    So this counts each and fails when the provider's total is not exactly the automatic asks plus the presses
+    the case performed. That catches three things the single number it replaced could not tell apart: a flood
+    (a request nobody asked for), a silent ask (a request with no log line behind it), and a press that got
+    retried. Assert-only by design: pg_say writes to the output stream, so a helper that both printed and
+    returned would mix its notes into the returned value.
+#>
+function pg_ladder_asks {
+	[CmdletBinding()]
+	param(
+		[Parameter(Mandatory = $true)][AllowEmptyString()][string]$LogText,
+		[Parameter(Mandatory = $true)][string]$Id,
+		[Parameter(Mandatory = $true)][AllowEmptyString()][string]$ProviderRaw,
+		[int]$Presses = 0,
+		[int]$Auto = -1,
+		[int]$Retries = -1,
+		[string]$Label = ''
+	)
+
+	$tag = if ($Label) { "${Label}: " } else { "card '$Id': " }
+	$q = [regex]::Escape($Id)
+	$autoLines = @([regex]::Matches($LogText,
+		"(?m)^.*streaming destination '$q': the card asked its provider on its own - .*$"))
+	$retryLines = @($autoLines | Where-Object { $_.Value -match 'the provider did not answer the first request' })
+	$held = @([regex]::Matches($LogText, "(?m)^.*streaming destination '$q': the ladder ask is held - .*$"))
+	$cached = @([regex]::Matches($LogText,
+		"(?m)^.*streaming destination '$q': the ladder was answered from cache - .*$"))
+	$posts = @($ProviderRaw -split "`n" | Where-Object { $_.Trim() -ne '' })
+
+	foreach ($l in $autoLines) {
+		pg_say ("  meas  {0}the page asked on its own: {1}" -f $tag, ($l.Value -replace '^.*on its own - ', '').Trim())
+	}
+	foreach ($l in $held) {
+		pg_say ("  meas  {0}an ask was held: {1}" -f $tag, ($l.Value -replace '^.*the ladder ask is held - ', '').Trim())
+	}
+
+	$asked = @($autoLines | Where-Object { $_.Value -notmatch 'the provider did not answer the first request' })
+	if ($Auto -ge 0) {
+		pg_check ($asked.Count -eq $Auto) (
+			"$tag the page asked its provider on its own $Auto question(s) - $($asked.Count) ask line(s), " +
+			"$($retryLines.Count) of them a retry (a press never prints this line, so presses are not counted here)")
+	}
+	if ($Retries -ge 0) {
+		pg_check ($retryLines.Count -eq $Retries) (
+			"$tag the automatic ask retried a round trip that got no answer $Retries time(s) - got $($retryLines.Count) " +
+			"(the product allows one per claim per card; a press is never retried)")
+	}
+	pg_check ($posts.Count -eq $autoLines.Count + $Presses) (
+		"$tag every request the provider recorded is accounted for: $($posts.Count) arrived = $($autoLines.Count) the " +
+		"page asked + $Presses pressed ($($cached.Count) answered from cache cost no request, $($held.Count) held) - " +
+		"an unexplained request is a flood, and a request with no line behind it is an ask that did not say who asked")
+}
+

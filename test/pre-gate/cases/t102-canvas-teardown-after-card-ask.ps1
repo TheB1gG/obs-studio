@@ -78,7 +78,7 @@ foreach ($f in @('service.json', 'service_b.json')) {
 }
 
 # The step budget is the quit's deadline, and it has to survive a loaded box: measured on this run the 300 ms
-# chain slipped to ~2.5 s per step (a game emulator owned 16 cores), so the chain is six steps and quit@ asks
+# chain slipped to ~2.5 s per step (a game emulator owned most of the cores), so the chain is six steps and quit@ asks
 # for t+75 - long after the close, and long before the runner's patience. A quit that fires while the modal is
 # still up is refused and never retried (§9.10), which is what the killed 04:14/04:16 runs came from.
 $steps = @(
