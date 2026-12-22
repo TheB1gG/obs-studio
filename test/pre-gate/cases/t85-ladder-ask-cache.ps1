@@ -87,9 +87,14 @@ $ladderText = @'
 # runs for both opens of one process - which is the only way to score a cache that outlives the dialog.
 $key1 = 'pregate-t85-key-one'
 $key2 = 'pregate-t85-key-two'
+# There is deliberately NO `mtvcache:clear` at the head of this list. The probe arms per dialog, so one script
+# runs for BOTH opens of one process, and a clear here would wipe the process-wide singleton at the start of the
+# second dialog - destroying the exact thing this case exists to measure ("the process still remembers the
+# answer"). Measured 2026-12-22: with the clear in front of both opens, phase A dialled 6 times instead of 4 and
+# every d2 read answered cache='miss'. The process is fresh when phase A launches, so d1 needs no clear, and
+# phase B inserts its own clear in front of each committed key below.
 $scriptSteps = @(
 	'page:output', 'tab:0',
-	'mtvcache:clear',
 	'click:destinationExpander#0', 'delay:1500', 'delay:300',
 	'mtv:a',
 	"text:destinationEndpointKey:$key1", 'delay:6000', 'delay:300', 'mtv:a',
@@ -102,7 +107,6 @@ $scriptSteps = @(
 # served from memory. The step list is one comma-separated string built by a replace, not an array (AGENTS 8
 # rule 8: a PowerShell array assigned to $env: joins with spaces, and a step with a leading space is a MISS).
 $controlSteps = ($scriptSteps -replace 'text:destinationEndpointKey', "mtvcache:clear,text:destinationEndpointKey")
-$stepCount = $scriptSteps.Split(',').Count
 
 # One launch: the fixture's endpoint, its own listener, its own request file, one dialog opened twice.
 function Run-T85Phase {
@@ -111,20 +115,46 @@ function Run-T85Phase {
 	$seen = Join-Path $PG.Work "t85-seen-$Tag.txt"
 	Remove-Item $seen, (Join-Path $PG.Work "t85-provider-$Tag.log") -Force -ErrorAction SilentlyContinue
 
-	# The destination's own endpoint (AGENTS 9.1): the address lives in this destination's service file, and
+	# The destination's own endpoint (AGENTS 9.1): the address lives in **this destination's** service file, and
 	# nothing global points the app at a provider. The key is deliberately **empty** here - the page-open pump
 	# refuses a card whose key line is empty (a provider answers such a request with a refusal the card would
 	# then show as though the user had asked for it), and that guard is what makes every request this case
 	# counts one this script caused. The typed values below are what arm the asks.
-	[System.IO.File]::WriteAllText((Join-Path $dir 'service.json'),
+	#
+	# The file is named for the destination, not for the profile - but the **name is not what points the card at
+	# it**. pg_install_profile marks destination a with FollowsProfileService=true, and serviceLookup() reads
+	# owns_service first and only then falls back to the profile's service.json, so a service_a.json that no key
+	# names is a file the card never opens (this file's own comment on that rule: "a file no key points at must
+	# not silently put an old stream key back into use"). Measured 2026-12-22: the ask died at the address guard
+	# - "the ladder ask is refused - this destination carries no provider address to ask" - while the probe
+	# printed own='(not owned: follows the profile's service)' beside a service_a.json that demonstrably carried
+	# the address. t55's c/d cards are the shape that works: OwnService=true in [Stream-<id>] plus rtmp_custom
+	# with the address inside settings. The key is flipped below, and asserted there before it is flipped.
+	[System.IO.File]::WriteAllText((Join-Path $dir 'service_a.json'),
 		('{"type":"rtmp_custom","settings":{"server":"rtmp://ladder.test/live","key":"",' +
 		'"multitrack_video_configuration_url":"http://127.0.0.1:' + $Port + '/ladder"}}'))
 	$ini = Join-Path $dir 'basic.ini'
 	$claim = @('MultitrackVideoMaximumAggregateBitrateAuto=true', 'MultitrackVideoMaximumVideoTracksAuto=true') -join "`n"
 	$text = [System.IO.File]::ReadAllText($ini)
+	# The card has to be told it owns its endpoint, or the file above is dead weight (§9.1: the key, not the
+	# file name, is what the loader reads). Asserted before the replace so a changed fixture shape fails loudly
+	# instead of quietly testing a card that asks nothing (§8 rule 2: a green over a channel that never answers
+	# measures nothing). Only this destination exists in the profile, so the literal is unambiguous here.
+	$follows = 'FollowsProfileService=true'
+	$owns = 'OwnService=true'
+	# Flip FIRST, then assert the state the file is left in. pg_install_profile hands destination a over marked
+	# FollowsProfileService=true, so asserting the owning state on the text read *before* the replace could only
+	# ever fail - measured 2026-12-22: "own=False follows=True" printed beside a run whose card resolved its
+	# address and dialled exactly the four requests the cache model predicts. The product was right; the reader
+	# was looking one line too early. What must hold after this block is that ONE key names the endpoint, and it
+	# is the own-service one, or the fixture's address is dead weight (§9.1) - which is what is asserted.
+	if ($text.Contains($follows)) { $text = $text.Replace($follows, $owns) }
+	elseif (-not $text.Contains($owns)) { $text = $text.Replace("Enabled=true", "Enabled=true`n$owns") }
+	pg_check ($text.Contains($owns) -and -not $text.Contains($follows)) "destination a owns its endpoint after the fixture writes it (own=$($text.Contains($owns)) follows=$($text.Contains($follows)))"
 	if ($text -notmatch 'MultitrackVideoMaximumAggregateBitrateAuto') {
-		[System.IO.File]::WriteAllText($ini, $text.Replace("[Stream-a]`n", "[Stream-a]`n$claim`n"))
+		$text = $text.Replace("[Stream-a]`n", "[Stream-a]`n$claim`n")
 	}
+	[System.IO.File]::WriteAllText($ini, $text)
 
 	$ladder = Join-Path $PG.Work "t85-ladder-$Tag.json"
 	[System.IO.File]::WriteAllText($ladder, $ladderText)
@@ -181,6 +211,10 @@ function Run-T85Phase {
 
 	return [pscustomobject]@{
 		Up = $true; Posts = $posts; Text = $logText; Exited = $exited; ExitCode = $exitCode
+		# Counted from the list THIS phase ran, never from $scriptSteps: the control list carries an extra
+		# `mtvcache:clear` before every committed key, so a shared total can never match and the assertion
+		# scored "reached its last step (0 of 2)" over two chains that had both finished.
+		StepTotal = $Steps.Split(',').Count
 		Crashes = (pg_new_crashes $crashesBefore)
 	}
 }
@@ -217,8 +251,8 @@ foreach ($phase in @(@{ Name = 'A'; R = $a }, @{ Name = 'B'; R = $b })) {
 	pg_check_shutdown -logText $r.Text -crashes $r.Crashes -exitCode $r.ExitCode -selfExited $r.Exited
 
 	pg_check ($r.Text -match 'pregate-ui armed') "phase $($phase.Name): the UI probe armed"
-	$runs = @([regex]::Matches($r.Text, "pregate-ui step: $stepCount/$stepCount")).Count
-	pg_check ($runs -eq 2) "phase $($phase.Name): Settings opened twice and each run reached its last step ($runs of 2)"
+	$runs = @([regex]::Matches($r.Text, "pregate-ui step: $($r.StepTotal)/$($r.StepTotal)")).Count
+	pg_check ($runs -eq 2) "phase $($phase.Name): Settings opened twice and each run reached its last step ($runs of 2, $($r.StepTotal) steps)"
 	$misses = @([regex]::Matches($r.Text, '(?m)^.*pregate-ui MISS: .*$'))
 	foreach ($m in $misses) { pg_say "  note  probe MISS: $($m.Value.Trim())" }
 	pg_check ($misses.Count -eq 0) "phase $($phase.Name): every probe step found its widget ($($misses.Count) MISS)"

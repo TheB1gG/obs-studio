@@ -117,38 +117,41 @@ $probe = 'cl', 'link', 'MSBuild', 'VBCSCompiler', 'gcc', 'g++', 'cc1plus', 'ninj
 # reads exactly like a starved consumer, so a foreign encoder must never be invisible to this sample).
 $suitePids = @(pg_owned_pids)
 $foreign = @(pg_foreign_procs)
-if ($foreign.Count) {
-	Write-Output "preflight: a broadcast is live on this box - processes with the suite's image names that it did not start:"
-	foreach ($f in $foreign) { Write-Output ("  - {0} pid {1} ({2})" -f $f.Name, $f.ProcessId, (pg_proc_who $f)) }
+# Two facts were printed as the scarier one. A process that shares the suite's image names is FOREIGN - the
+# suite must not stop it - but only an obs64 or a mediamtx can carry a stream. The msedgewebview2.exe hosts of
+# Edge, Teams and the IDE (README, third row of the ownership table) were announced as "a broadcast is live on
+# this box", which sends a reader hunting a stream that does not exist while the IDE is simply open (measured
+# 2026-12-21: six WebView2 hosts, no OBS running anywhere, and the refusal blamed a broadcast next to a real
+# 58% CPU spike from an unrelated app). Both kinds stay running and both still count as load: only ownership
+# excuses CPU here (AGENTS.md 9.10), never this relabelling.
+$carryStream = @('obs64.exe', 'mediamtx.exe')
+$streaming = @($foreign | Where-Object { $carryStream -contains $_.Name })
+$desktop = @($foreign | Where-Object { $carryStream -notcontains $_.Name })
+if ($streaming.Count) {
+	Write-Output "preflight: a broadcast is live on this box - a process with the suite's image names that it did not start:"
+	foreach ($f in $streaming) { Write-Output ("  - {0} pid {1} ({2})" -f $f.Name, $f.ProcessId, (pg_proc_who $f)) }
 	Write-Output '  they stay running: the suite kills only its own. Their CPU counts as load below.'
 }
-$foreignNames = ($foreign | ForEach-Object { "$($_.Name) pid $($_.ProcessId)" }) -join ', '
-$cores = [Environment]::ProcessorCount
-$before = @{}
-foreach ($pr in Get-Process) { try { $before[$pr.Id] = $pr.CPU } catch {} }
-Start-Sleep -Milliseconds 1000
-$used = 0.0
-$movers = @()
-$suite = 0.0
-foreach ($pr in Get-Process) {
-	if (-not $before.ContainsKey($pr.Id)) { continue }
-	try { $delta = $pr.CPU - $before[$pr.Id] } catch { continue }
-	if ($delta -le 0) { continue }
-	# The suite's own process family is not external load: a repeat loop (scratch/tmp/pg-repeat.ps1) ran
-	# cases back to back and the preflight refused runs 2-12 in 4 s each, because the previous case's OBS
-	# x264 threads and its lingering browser children were still burning cores. Scoped by pid, so a
-	# foreign instance of the same image is not excused by this line.
-	if ($suitePids -contains [int]$pr.Id) { $suite += $delta; continue }
-	$used += $delta
-	if ($delta -gt 0.25) { $movers += [pscustomobject]@{ Name = $pr.ProcessName; Sec = $delta } }
+if ($desktop.Count) {
+	Write-Output "preflight: desktop apps share the suite's image names (the WebView2 hosts of Edge, Teams, the IDE) - they carry no stream:"
+	foreach ($f in $desktop) { Write-Output ("  - {0} pid {1} ({2})" -f $f.Name, $f.ProcessId, (pg_proc_who $f)) }
 }
-$util = [math]::Round(100 * $used / $cores)
+$foreignNames = ($foreign | ForEach-Object { "$($_.Name) pid $($_.ProcessId)" }) -join ', '
+$streamingNames = ($streaming | ForEach-Object { "$($_.Name) pid $($_.ProcessId)" }) -join ', '
+# The sample is the library's own (pg_cpu_util), so the gate and the launcher that waits for a quiet box
+# measure the machine the same way - and a run is never refused for a load the waiter had already discounted.
+$samp = pg_cpu_util -ExcludePids $suitePids
+$cores = $samp.Cores
+$used = $samp.Used
+$suite = $samp.Suite
+$movers = $samp.Movers
+$util = $samp.Util
 if ($suite -gt 0.5) { Write-Output ("preflight: the suite family used " + [math]::Round($suite, 1) + " CPU-s in the sample (its own obs64, mediamtx, browser children) and is not counted as load") }
 if ($util -gt 25) {
 	$top = ($movers | Sort-Object Sec -Descending | Select-Object -First 4 |
 		ForEach-Object { "$($_.Name) $([math]::Round($_.Sec, 1))s" }) -join ', '
 	$busy += "CPU at $util% of $cores cores over the last second" + $(if ($top) { " (top: $top)" } else { '' })
-	if ($foreign.Count) { $busy += "a live broadcast is running outside the suite ($foreignNames) and shares the cores" }
+	if ($streaming.Count) { $busy += "a live broadcast is running outside the suite ($streamingNames) and shares the cores" }
 }
 $hot = @($movers | Where-Object { $probe -contains $_.Name } | ForEach-Object { $_.Name } | Select-Object -First 4)
 if ($hot.Count) { $busy += ("compiler/VM active: " + ($hot -join ', ')) }
@@ -160,15 +163,16 @@ if ($freeDiskGB -lt 5) { $busy += "only $freeDiskGB GB free on ${drive}: (the ca
 if ($busy.Count -and -not $ForceBusy) {
 	Write-Output 'PREFLIGHT FAIL - the machine is not idle, and the delivery metric cannot tell CPU starvation from a code defect'
 	foreach ($b in $busy) { Write-Output "  - $b" }
-	if ($foreign.Count) {
-		Write-Output "  the broadcast is not the suite's and will not be stopped for a run: $foreignNames"
+	if ($streaming.Count) {
+		Write-Output "  the broadcast is not the suite's and will not be stopped for a run: $streamingNames"
 		Write-Output '  a case that measures frames delivered over a run shares those cores with it, so the delivery numbers (t07-t09) are a shared-box measurement'
 	}
 	Write-Output '  let the job finish first, or pass -ForceBusy to accept a run measured on a loaded box (and say so in scratch/plan/CI-PENDING.md)'
 	exit 2
 }
 $note = if ($ForceBusy -and $busy.Count) { ", ACCEPTED ON A LOADED BOX: $($busy -join '; ')" } else { '' }
-if ($foreignNames) { $note += ", coexisting with a live broadcast: $foreignNames" }
+if ($streamingNames) { $note += ", coexisting with a live broadcast: $streamingNames" }
+elseif ($desktop.Count) { $note += ", next to $($desktop.Count) desktop WebView2 host(s) that share the image names" }
 Write-Output ("preflight: machine usable (CPU " + $util + "% of $cores cores, $freeGB GB RAM free, ${drive}: $freeDiskGB GB free$note)")
 
 # The redirect files of a case stay open after the case's own process is gone: OBS and the ingest
