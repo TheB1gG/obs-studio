@@ -201,7 +201,8 @@ $steps = @(
 	#     typing a size the list cannot offer (1920x1080 on a 1280x720 session), come back and stage it.
 	'label:encoderDefType:codec-row4', 'label:encoderDefShapeNote:note-row4',
 	'label:encoderDefRes:res-open', 'label:encoderDefFps:fps-open', 'label:encoderDefScale:scale-open',
-	'combo:encoderDefRes:640x360', 'combo:encoderDefFps:15', 'combo:encoderDefScale:OBS_SCALE_LANCZOS',
+	'combo:encoderDefRes:640x360', 'delay:400', 'label:encoderDefScale:scale-downscale',
+	'combo:encoderDefFps:15', 'combo:encoderDefScale:OBS_SCALE_LANCZOS',
 	'label:encoderDefShapeNote:note-shape',
 	'combo:encoderDefRes:1920x1080',
 	'label:encoderDefShapeNote:note-over', 'label:encoderDefRes:res-over',
@@ -696,12 +697,38 @@ $scaleList = [regex]::Match($scaleOpenLine, "choices='(.*)' checked='")
 pg_check ($scaleList.Success) 'the downscale-filter dropdown printed its entry list'
 if ($scaleList.Success) {
 	$se = @(($scaleList.Groups[1].Value -replace '^\d+ of \d+: ', '') -split ' \| ')
-	pg_say "  filter list: $($se.Count) entries (head: $($se[0]))"
-	pg_check ($se.Count -eq 8) ("the filter list is the profile's choice plus the Video tab's seven ($($se.Count))")
-	pg_check (($se | Where-Object { $_ -match '=OBS_SCALE_LANCZOS$' }).Count -eq 1) `
-		'the entry that reads "Lanczos" carries the OBS_SCALE_* spelling the pool resolves'
-	pg_check ($se[0] -notmatch '=') ("the head entry names nothing: no gpu_scale_type key, so the profile's filter" +
-		" applies ($($se[0]))")
+	pg_say "  no-downscale filter list: $($se.Count) entries (head: $($se[0]))"
+	pg_check ($se.Count -eq 1) 'a size that filters no pixel shuts the box to one preserved entry'
+	pg_check ($scaleOpenLine -match "enabled='no'") 'the no-downscale box is disabled, not merely empty'
+	pg_check ($se[0] -match '=OBS_SCALE_BICUBIC$') 'the disabled entry preserves the effective Bicubic fallback in its data'
+}
+
+# The first read is intentionally before the size pick: it scores the no-downscale state. Read the same widget
+# again after 640x360 so the enabled half of the contract is measured on the widget, not inferred from the later pick.
+$scaleDownAt = -1
+for ($i = 0; $i -lt $lines.Count; $i++) {
+	if ($lines[$i] -match "pregate-ui step: \d+/\d+ 'label:encoderDefScale:scale-downscale'") { $scaleDownAt = $i; break }
+}
+$scaleDownLine = ''
+if ($scaleDownAt -ge 0) {
+	for ($i = $scaleDownAt + 1; $i -lt $lines.Count; $i++) {
+		if ($lines[$i] -match "pregate-ui label: 'encoderDefScale'") { $scaleDownLine = $lines[$i]; break }
+		if ($lines[$i] -match 'pregate-ui step:') { break }
+	}
+}
+pg_check ([bool]$scaleDownLine) 'the post-640x360 filter list was read from the same widget'
+if ($scaleDownLine) {
+	$scaleDownList = [regex]::Match($scaleDownLine, "choices='(.*)' checked='")
+	pg_check ($scaleDownList.Success) 'the reopened downscale-filter dropdown printed its entry list'
+	if ($scaleDownList.Success) {
+		$sd = @(($scaleDownList.Groups[1].Value -replace '^\d+ of \d+: ', '') -split ' \| ')
+		pg_say "  reopened filter list: $($sd.Count) entries (head: $($sd[0]))"
+		pg_check ($sd.Count -eq 8) ("a real downscale restores the profile's choice plus the Video tab's seven ($($sd.Count))")
+		pg_check ($scaleDownLine -match "enabled='yes'") 'the reopened filter box accepts keyboard input'
+		pg_check (($sd | Where-Object { $_ -match '=OBS_SCALE_LANCZOS$' }).Count -eq 1) `
+			'the entry that reads "Lanczos" carries the OBS_SCALE_* spelling the pool resolves'
+		pg_check ($sd[0] -notmatch '=') 'the normal head entry names no explicit scaler'
+	}
 }
 # The sentence under the row is the row's own restatement: it names what the user typed and the session's
 # numbers the request is measured against, before Apply is pressed.
